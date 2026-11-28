@@ -165,36 +165,46 @@ export class DownloadManager {
 
     void (async () => {
       try {
-        const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", {
+        const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12", {
           headers: { "User-Agent": "SiMplE-MoE-Studio" },
           signal: ctrl.signal
         });
         if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
-        const data = (await res.json()) as {
+        const releases = (await res.json()) as Array<{
           tag_name: string;
           assets: Array<{ name: string; browser_download_url: string; size: number }>;
-        };
+        }>;
 
         const mainMatchers: Record<typeof backend, RegExp[]> = {
           vulkan: [/win-vulkan-x64\.zip$/i],
-          cuda: [/win-cuda-12.*x64\.zip$/i, /win-cuda.*x64\.zip$/i],
+          cuda: [/win-cuda-12.*x64\.zip$/i, /win-cuda-13.*x64\.zip$/i, /win-cuda.*x64\.zip$/i],
           cpu: [/win-cpu-x64\.zip$/i, /win-avx2-x64\.zip$/i]
         };
 
-        let mainAsset = null;
-        for (const rx of mainMatchers[backend]) {
-          mainAsset = data.assets.find((a) => rx.test(a.name) && !/^cudart-/i.test(a.name));
+        let chosenRelease: (typeof releases)[number] | null = null;
+        let mainAsset: { name: string; browser_download_url: string; size: number } | null = null;
+
+        for (const rel of releases) {
+          if (!Array.isArray(rel.assets) || rel.assets.length === 0) continue;
+          for (const rx of mainMatchers[backend]) {
+            const found = rel.assets.find((a) => rx.test(a.name) && !/^cudart-/i.test(a.name));
+            if (found) {
+              chosenRelease = rel;
+              mainAsset = found;
+              break;
+            }
+          }
           if (mainAsset) break;
         }
-        if (!mainAsset) {
-          throw new Error(`Не найден Windows x64 архив llama.cpp для ${backend}`);
+
+        if (!chosenRelease || !mainAsset) {
+          throw new Error(`Не найден Windows x64 архив llama.cpp для ${backend} в последних 12 релизах`);
         }
 
         const assetsToDownload = [mainAsset];
         if (backend === "cuda") {
-          // Match exact CUDA version (e.g. 12.4) for cudart runtime DLLs
           const verMatch = /cuda-([\d.]+)/i.exec(mainAsset.name);
-          const cudart = data.assets.find(
+          const cudart = chosenRelease.assets.find(
             (a) =>
               /^cudart-llama-bin-win-cuda/i.test(a.name) &&
               /x64\.zip$/i.test(a.name) &&
@@ -204,7 +214,7 @@ export class DownloadManager {
         }
 
         const totalSize = assetsToDownload.reduce((acc, a) => acc + a.size, 0);
-        task.label = `llama.cpp ${data.tag_name} (${backend.toUpperCase()})`;
+        task.label = `llama.cpp ${chosenRelease.tag_name} (${backend.toUpperCase()})`;
         task.totalBytes = totalSize;
         this.emit(task);
 
@@ -232,15 +242,19 @@ export class DownloadManager {
 
         for (const zp of zipPaths) {
           if (process.platform === "win32") {
-            await execFileAsync(
-              "powershell",
-              [
-                "-NoProfile",
-                "-Command",
-                `Expand-Archive -Path "${zp}" -DestinationPath "${runtimeDir}" -Force`
-              ],
-              { timeout: 120000 }
-            );
+            try {
+              await execFileAsync("tar", ["-xf", zp, "-C", runtimeDir], { timeout: 120000 });
+            } catch {
+              await execFileAsync(
+                "powershell",
+                [
+                  "-NoProfile",
+                  "-Command",
+                  `Expand-Archive -Path "${zp}" -DestinationPath "${runtimeDir}" -Force`
+                ],
+                { timeout: 120000 }
+              );
+            }
           } else {
             await execFileAsync("unzip", ["-o", zp, "-d", runtimeDir], { timeout: 120000 });
           }

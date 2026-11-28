@@ -359,40 +359,38 @@ export class LlamaRunner {
     downloadUrl: string;
     sizeMb: number;
   }> {
-    const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", {
+    const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12", {
       headers: { "User-Agent": "SiMplE-MoE-Orchestrator" }
     });
     if (!res.ok) {
       throw new Error(`GitHub API ответил статусом ${res.status}`);
     }
-    const data = (await res.json()) as {
+    const releases = (await res.json()) as Array<{
       tag_name: string;
       assets: Array<{ name: string; browser_download_url: string; size: number }>;
-    };
+    }>;
 
     const matchers: Record<typeof backend, RegExp[]> = {
-      cuda: [/win-cuda-12.*x64\.zip$/i, /win-cuda.*x64\.zip$/i],
+      cuda: [/win-cuda-12.*x64\.zip$/i, /win-cuda-13.*x64\.zip$/i, /win-cuda.*x64\.zip$/i],
       vulkan: [/win-vulkan-x64\.zip$/i],
       cpu: [/win-cpu-x64\.zip$/i, /win-avx2-x64\.zip$/i]
     };
 
-    let chosen = null;
-    for (const rx of matchers[backend]) {
-      chosen = data.assets.find((a) => rx.test(a.name) && !a.name.includes("cudart"));
-      if (chosen) break;
-    }
-    if (!chosen) {
-      chosen = data.assets.find((a) => /win.*x64\.zip$/i.test(a.name));
-    }
-    if (!chosen) {
-      throw new Error(`Не найден подходящий Windows x64 архив для бэкенда ${backend}`);
+    for (const rel of releases) {
+      if (!Array.isArray(rel.assets) || rel.assets.length === 0) continue;
+      for (const rx of matchers[backend]) {
+        const chosen = rel.assets.find((a) => rx.test(a.name) && !/^cudart-/i.test(a.name));
+        if (chosen) {
+          return {
+            tag: rel.tag_name,
+            assetName: chosen.name,
+            downloadUrl: chosen.browser_download_url,
+            sizeMb: Math.round((chosen.size / (1024 * 1024)) * 10) / 10
+          };
+        }
+      }
     }
 
-    return {
-      tag: data.tag_name,
-      assetName: chosen.name,
-      downloadUrl: chosen.browser_download_url,
-      sizeMb: Math.round((chosen.size / (1024 * 1024)) * 10) / 10
-    };
+    throw new Error(`Не найден подходящий Windows x64 архив для бэкенда ${backend}`);
   }
 }

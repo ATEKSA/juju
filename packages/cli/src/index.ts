@@ -198,26 +198,33 @@ async function cmdSetup(args: string[]): Promise<void> {
   const runtimeDir = path.resolve(process.cwd(), "runtime", "llama-cpp");
   await fsp.mkdir(runtimeDir, { recursive: true });
 
-  console.log(`${c.cyan}[SiMplE setup]${c.reset} Запрашиваю последний релиз ggml-org/llama.cpp (${backend})...`);
-  const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", {
+  console.log(`${c.cyan}[SiMplE setup]${c.reset} Ищу свежий бинарный релиз ggml-org/llama.cpp (${backend})...`);
+  const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12", {
     headers: { "User-Agent": "SiMplE-CLI" }
   });
   if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
-  const data = (await res.json()) as {
+  const releases = (await res.json()) as Array<{
     tag_name: string;
     assets: Array<{ name: string; browser_download_url: string; size: number }>;
-  };
+  }>;
 
   const rx =
     backend === "cuda"
-      ? /win-cuda.*x64\.zip$/i
+      ? /win-cuda-12.*x64\.zip$/i
       : backend === "cpu"
         ? /win-cpu-x64\.zip$/i
         : /win-vulkan-x64\.zip$/i;
-  const asset =
-    data.assets.find((a) => rx.test(a.name) && !a.name.includes("cudart")) ??
-    data.assets.find((a) => /win.*x64\.zip$/i.test(a.name));
-  if (!asset) throw new Error(`Подходящий архив для ${backend} не найден`);
+  let data = releases[0];
+  let asset: { name: string; browser_download_url: string; size: number } | undefined;
+  for (const rel of releases) {
+    const found = rel.assets?.find((a) => rx.test(a.name) && !/^cudart-/i.test(a.name));
+    if (found) {
+      data = rel;
+      asset = found;
+      break;
+    }
+  }
+  if (!asset) throw new Error(`Подходящий архив для ${backend} не найден в последних релизах`);
 
   const zipPath = path.join(runtimeDir, asset.name);
   console.log(`  Релиз: ${data.tag_name} · ${asset.name} (${(asset.size / 1024 / 1024).toFixed(1)} МБ)`);
