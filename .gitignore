@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-bundle/
+release/
+runtime/
+models/
+workspace-sandbox/
+.env
+*.gguf
+*.log

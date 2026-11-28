@@ -1,0 +1,19 @@
+{
+  "name": "simple-moe-engine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SiMplE — Local MoE AI Orchestrator, 4-Tier Memory Planner, OpenAI/Anthropic Proxy, and Agentic Coding Studio",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n API,WEB -c cyan,yellow \"pnpm --filter @simple/server dev\" \"pnpm --filter @simple/web dev\"",
+    "build": "pnpm --filter @simple/shared build && pnpm --filter @simple/server build && pnpm --filter @simple/web build && pnpm --filter @simple/cli build",
+    "start": "node packages/server/dist/index.js",
+    "test": "pnpm --filter @simple/shared test && pnpm --filter @simple/server test",
+    "build:exe": "node scripts/build-installer.mjs",
+    "simple": "node --experimental-strip-types packages/cli/src/index.ts"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}
