@@ -85,7 +85,7 @@ const RU = {
   connectDesc: "Запускай тяжёлые модели на видеокарте друга, пока агент работает с ТВОИМИ файлами на ТВОЁМ ПК, либо раздай свой ИИ по сети.",
   friendConnectTitle: "Подключиться к ПК друга (Remote GPU)",
   friendConnectSub: "Нейросеть считается на ПК друга, а файлы, воркспейс, YouTube и Live Preview работают локально у тебя.",
-  pairingPlaceholder: "Вставь код подключения друга: simple://192.168.x.x:11435#smpl_...",
+  pairingPlaceholder: "Вставь интернет-код (https://....trycloudflare.com#smpl_...) или LAN-код (simple://...)",
   connectFriendBtn: "Подключиться к ПК друга",
   disconnectBtn: "Отключиться",
   hostTitle: "Раздать мой ИИ другу (Host Mode)",
@@ -95,7 +95,15 @@ const RU = {
   rotateToken: "Сменить токен",
   copyCode: "Копировать код",
   copied: "Скопировано",
-  hostFirewallTip: "Для подключения из другого дома используйте бесплатный Tailscale или Radmin VPN (и откройте порт 11435 в брандмауэре Windows)."
+  tunnelTitle: "Интернет-туннель (БЕЗ Radmin VPN и на разном интернете)",
+  tunnelSub: "Создаёт защищённый HTTPS-адрес через Cloudflare в 1 клик. Другу достаточно вставить этот код — никаких VPN, проброса портов и настроек роутера.",
+  tunnelStartBtn: "Создать интернет-код (без VPN)",
+  tunnelStopBtn: "Остановить туннель",
+  tunnelDownloading: "Скачиваю cloudflared.exe (один раз)...",
+  tunnelStarting: "Поднимаю защищённый HTTPS-туннель Cloudflare...",
+  tunnelReady: "Туннель активен · отправь этот код другу:",
+  tunnelLanHeader: "Коды для локальной сети (один Wi-Fi или Radmin / Tailscale):",
+  hostFirewallTip: "Совет: чтобы подключиться с другого интернета без VPN, нажми «Создать интернет-код (без VPN)» выше. Коды ниже нужны только для одного Wi-Fi или Radmin/Tailscale."
 } as const;
 
 const EN: Record<keyof typeof RU, string> = {
@@ -179,7 +187,7 @@ const EN: Record<keyof typeof RU, string> = {
   connectDesc: "Run heavy models on a friend's GPU while the AI agent works directly on YOUR local files, or share your GPU securely.",
   friendConnectTitle: "Connect to Friend's PC (Remote GPU)",
   friendConnectSub: "Inference runs on your friend's GPU while your files, workspace, YouTube & Live Preview stay 100% local on your PC.",
-  pairingPlaceholder: "Paste friend's pairing code: simple://192.168.x.x:11435#smpl_...",
+  pairingPlaceholder: "Paste internet code (https://....trycloudflare.com#smpl_...) or LAN code (simple://...)",
   connectFriendBtn: "Connect Friend PC",
   disconnectBtn: "Disconnect",
   hostTitle: "Share my AI GPU with a friend (Host Mode)",
@@ -189,7 +197,15 @@ const EN: Record<keyof typeof RU, string> = {
   rotateToken: "Rotate token",
   copyCode: "Copy pairing code",
   copied: "Copied",
-  hostFirewallTip: "To connect over the internet (different homes), use free Tailscale or Radmin VPN and allow TCP port 11435 in Windows Firewall."
+  tunnelTitle: "Public Internet Tunnel (No VPN / No Radmin needed)",
+  tunnelSub: "Creates a secure Cloudflare HTTPS link in 1 click. Works across different networks & cities with zero VPN or port forwarding.",
+  tunnelStartBtn: "Create Internet Code (No VPN)",
+  tunnelStopBtn: "Stop Tunnel",
+  tunnelDownloading: "Downloading cloudflared.exe (one-time)...",
+  tunnelStarting: "Starting secure Cloudflare HTTPS tunnel...",
+  tunnelReady: "Tunnel live · send this code to your friend:",
+  tunnelLanHeader: "Local LAN / VPN codes (same Wi-Fi, Radmin, or Tailscale):",
+  hostFirewallTip: "Tip: to connect across the internet without any VPN, click 'Create Internet Code (No VPN)' above. LAN codes below are only needed for same Wi-Fi or Radmin/Tailscale."
 };
 
 export type DictKey = keyof typeof RU;

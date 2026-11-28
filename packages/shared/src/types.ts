@@ -239,11 +239,21 @@ export interface EngineRuntimeState {
   lastPrefillTokPerSec: number;
 }
 
+export interface TunnelState {
+  status: "stopped" | "downloading" | "starting" | "running" | "error";
+  publicUrl: string | null;
+  pairingCode: string | null;
+  binaryFound: boolean;
+  downloadPct: number;
+  error: string | null;
+}
+
 export interface NetworkShareConfig {
   enabled: boolean;
   port: number;
   token: string;
   addresses: Array<{ iface: string; ip: string; pairingCode: string }>;
+  tunnel?: TunnelState;
 }
 
 export interface SavedChatMessage {

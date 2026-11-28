@@ -117,6 +117,14 @@ export function App() {
         // ignore
       }
     });
+    es.addEventListener("network", (ev) => {
+      try {
+        const net = JSON.parse((ev as MessageEvent).data) as NetworkShareConfig;
+        setState((prev) => (prev ? { ...prev, network: net } : prev));
+      } catch {
+        // ignore
+      }
+    });
 
     return () => {
       active = false;
@@ -536,7 +544,13 @@ export function App() {
           </span>
         </div>
         <div className="status-group">
-          <span>{state.network.enabled ? "Host Mode: ON" : state.hardware.active.name}</span>
+          <span>
+            {state.network.tunnel?.status === "running"
+              ? "Internet Tunnel: LIVE"
+              : state.network.enabled
+                ? "Host Mode: ON"
+                : state.hardware.active.name}
+          </span>
           <span>OpenAI + Anthropic API · :11435</span>
         </div>
       </footer>

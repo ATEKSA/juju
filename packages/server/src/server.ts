@@ -19,6 +19,7 @@ import { HardwareProbe } from "./engine/hardwareProbe.js";
 import { LlamaRunner } from "./engine/llamaRunner.js";
 import { DownloadManager } from "./engine/downloader.js";
 import { NetworkShareManager, parsePairingInput } from "./engine/networkShare.js";
+import { TunnelManager } from "./engine/tunnelManager.js";
 import { WorkspaceManager } from "./workspace/workspaceManager.js";
 import { ChatStore } from "./workspace/chatStore.js";
 import {
@@ -62,6 +63,7 @@ export class SimpleServer {
   public readonly runner: LlamaRunner;
   public readonly downloader: DownloadManager;
   public readonly network: NetworkShareManager;
+  public readonly tunnel: TunnelManager;
   public readonly workspace: WorkspaceManager;
   public readonly chats: ChatStore;
   private server: http.Server | null = null;
@@ -77,6 +79,7 @@ export class SimpleServer {
     this.runner = new LlamaRunner(opts.rootDir);
     this.downloader = new DownloadManager();
     this.network = new NetworkShareManager(opts.rootDir, opts.port || 11435);
+    this.tunnel = new TunnelManager(opts.rootDir, opts.port || 11435);
     this.workspace = new WorkspaceManager(path.join(opts.rootDir, "workspace-sandbox"));
     this.chats = new ChatStore(opts.rootDir);
     this.fetchFn = opts.fetchImpl ?? fetch;
@@ -105,6 +108,20 @@ export class SimpleServer {
         client.write(payload);
       }
     });
+
+    this.tunnel.onUpdate(() => {
+      const payload = `event: network\ndata: ${JSON.stringify(this.getNetworkConfigWithTunnel())}\n\n`;
+      for (const client of this.sseClients) {
+        client.write(payload);
+      }
+    });
+  }
+
+  private getNetworkConfigWithTunnel() {
+    return {
+      ...this.network.getConfig(),
+      tunnel: this.tunnel.getState()
+    };
   }
 
   async refreshLocalModels(extraDirs: string[] = []): Promise<ModelSpec[]> {
@@ -193,6 +210,8 @@ export class SimpleServer {
       }
     }
     this.sseClients.clear();
+    await this.tunnel.stop();
+    await this.runner.stopRpcWorker();
     await this.runner.stop();
     if (this.server) {
       await new Promise<void>((resolve) => this.server!.close(() => resolve()));
@@ -277,7 +296,30 @@ export class SimpleServer {
 
   private isLoopback(req: http.IncomingMessage): boolean {
     const addr = req.socket?.remoteAddress ?? "127.0.0.1";
-    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+    const isLocalIp = addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+    if (!isLocalIp) return false;
+    // Traffic arriving via Cloudflare Quick Tunnel or any reverse proxy connects from 127.0.0.1
+    // locally, so we MUST treat proxied/external Host headers as remote untrusted traffic!
+    if (
+      req.headers["cf-connecting-ip"] ||
+      req.headers["cf-ray"] ||
+      req.headers["x-forwarded-for"] ||
+      req.headers["x-forwarded-host"] ||
+      req.headers["forwarded"] ||
+      req.headers["x-real-ip"]
+    ) {
+      return false;
+    }
+    const hostHeader = String(req.headers.host ?? "").toLowerCase().trim();
+    if (hostHeader) {
+      const hostOnly = hostHeader.startsWith("[")
+        ? hostHeader.slice(0, hostHeader.indexOf("]") + 1)
+        : hostHeader.split(":")[0];
+      if (hostOnly !== "127.0.0.1" && hostOnly !== "localhost" && hostOnly !== "[::1]") {
+        return false;
+      }
+    }
+    return true;
   }
 
   private async buildTelemetrySnapshot(): Promise<TelemetrySnapshot> {
@@ -460,7 +502,7 @@ export class SimpleServer {
         logs: this.runner.getLogs(),
         downloads: this.downloader.listTasks(),
         chats: this.chats.list(),
-        network: this.network.getConfig(),
+        network: this.getNetworkConfigWithTunnel(),
         cluster: {
           nodes: this.runner.getClusterNodes(),
           worker: this.runner.getRpcWorkerStatus()
@@ -565,28 +607,45 @@ export class SimpleServer {
       return;
     }
 
-    // ---- Network Share (Host Mode) & Connect Friend PC (Remote GPU Client) ----
+    // ---- Network Share (Host Mode), Cloudflare Internet Tunnel & Connect Friend PC ----
     if (method === "GET" && pathname === "/api/network/status") {
-      this.sendJson(res, 200, this.network.getConfig());
+      this.sendJson(res, 200, this.getNetworkConfigWithTunnel());
       return;
     }
 
     if (method === "POST" && pathname === "/api/network/share") {
       const body = await this.readJson<{ enabled?: boolean }>(req);
       const cfg = await this.network.setEnabled(Boolean(body.enabled));
+      if (!cfg.enabled) {
+        await this.tunnel.stop();
+      }
       this.runner.log(
         "info",
         cfg.enabled
           ? `Режим раздачи ИИ (Host Mode) ВКЛЮЧЁН на порту ${cfg.port}`
           : "Режим раздачи ИИ (Host Mode) выключен"
       );
-      this.sendJson(res, 200, cfg);
+      this.sendJson(res, 200, this.getNetworkConfigWithTunnel());
       return;
     }
 
     if (method === "POST" && pathname === "/api/network/rotate-token") {
       const cfg = await this.network.rotateToken();
-      this.sendJson(res, 200, cfg);
+      this.tunnel.updateToken(cfg.token);
+      this.sendJson(res, 200, this.getNetworkConfigWithTunnel());
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/network/tunnel/start") {
+      const cfg = await this.network.setEnabled(true);
+      this.tunnel.start(cfg.token, (lvl, msg) => this.runner.log(lvl, msg));
+      this.sendJson(res, 200, this.getNetworkConfigWithTunnel());
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/network/tunnel/stop") {
+      await this.tunnel.stop();
+      this.sendJson(res, 200, this.getNetworkConfigWithTunnel());
       return;
     }
 
@@ -600,10 +659,18 @@ export class SimpleServer {
       const probeHeaders: Record<string, string> = {};
       if (token) probeHeaders.Authorization = `Bearer ${token}`;
 
-      const probe = await this.fetchFn(`${baseUrl}/api/peer/info`, {
-        headers: probeHeaders,
-        signal: AbortSignal.timeout(7000)
-      });
+      let probe: Response;
+      try {
+        probe = await this.fetchFn(`${baseUrl}/api/peer/info`, {
+          headers: probeHeaders,
+          signal: AbortSignal.timeout(15000)
+        });
+      } catch (err) {
+        this.sendJson(res, 502, {
+          error: `Не удалось достучаться до ПК друга (${(err as Error).message}). Если интернет-туннель только создан, подождите 5 секунд и нажмите «Подключиться» ещё раз.`
+        });
+        return;
+      }
       if (!probe.ok) {
         const errText = await probe.text();
         this.sendJson(res, probe.status, {

@@ -3,12 +3,15 @@ import {
   Check,
   Cloud,
   Copy,
+  Globe,
   Link2,
+  Loader2,
   Network,
   Play,
   Plus,
   RefreshCw,
   ShieldCheck,
+  Square,
   Trash2,
   Unplug,
   Wifi
@@ -68,6 +71,36 @@ export function ConnectView({
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [probeOut, setProbeOut] = useState<string | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+
+  const tunnel = network.tunnel ?? {
+    status: "stopped" as const,
+    publicUrl: null,
+    pairingCode: null,
+    binaryFound: false,
+    downloadPct: 0,
+    error: null
+  };
+
+  const handleStartTunnel = async () => {
+    setTunnelBusy(true);
+    try {
+      const cfg = await api.startTunnel();
+      onNetworkUpdated(cfg);
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStopTunnel = async () => {
+    setTunnelBusy(true);
+    try {
+      const cfg = await api.stopTunnel();
+      onNetworkUpdated(cfg);
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
 
   const apiBase = window.location.origin.includes("5173")
     ? "http://127.0.0.1:11435"
@@ -306,6 +339,9 @@ export function ConnectView({
               style={{ flex: 1, minWidth: 280 }}
               value={pairingInput}
               onChange={(e) => setPairingInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleConnectPeer();
+              }}
               placeholder={tr(lang, "pairingPlaceholder")}
             />
             <button
@@ -328,8 +364,8 @@ export function ConnectView({
           )}
         </div>
 
-        {/* 3. Host Mode: Share YOUR GPU */}
-        <div className="panel">
+        {/* 3. Host Mode: Share YOUR GPU (1-Click Public Internet Tunnel + LAN) */}
+        <div className="panel featured">
           <div className="panel-head">
             <div>
               <h2 className="panel-title" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -338,7 +374,7 @@ export function ConnectView({
               </h2>
               <div className="panel-sub">{tr(lang, "hostSub")}</div>
             </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               <button
                 type="button"
                 className={`btn sm ${network.enabled ? "danger" : "primary"}`}
@@ -357,8 +393,159 @@ export function ConnectView({
             </div>
           </div>
 
+          {/* 1-Click Public Internet Tunnel (Cloudflare Quick Tunnel — No Radmin / No VPN!) */}
+          <div
+            style={{
+              padding: "14px 16px",
+              borderRadius: 12,
+              background:
+                tunnel.status === "running"
+                  ? "linear-gradient(180deg, rgba(52, 211, 153, 0.09), rgba(52, 211, 153, 0.03))"
+                  : "rgba(255, 255, 255, 0.03)",
+              border:
+                tunnel.status === "running"
+                  ? "1px solid rgba(52, 211, 153, 0.35)"
+                  : "1px solid var(--border-strong)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              marginBottom: network.enabled ? 14 : 0
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap"
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 13.5,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8
+                  }}
+                >
+                  <Globe
+                    size={15}
+                    color={tunnel.status === "running" ? "var(--status-ok)" : "var(--tier-vram)"}
+                  />
+                  {tr(lang, "tunnelTitle")}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                  {tr(lang, "tunnelSub")}
+                </div>
+              </div>
+
+              {tunnel.status === "stopped" || tunnel.status === "error" ? (
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={tunnelBusy}
+                  onClick={() => void handleStartTunnel()}
+                >
+                  <Globe size={14} />
+                  {tr(lang, "tunnelStartBtn")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  disabled={tunnelBusy}
+                  onClick={() => void handleStopTunnel()}
+                >
+                  <Square size={12} />
+                  {tr(lang, "tunnelStopBtn")}
+                </button>
+              )}
+            </div>
+
+            {tunnel.status === "downloading" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 12,
+                    color: "var(--ink-muted)"
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Loader2 size={13} className="spin" />
+                    {tr(lang, "tunnelDownloading")}
+                  </span>
+                  <span className="mono">{tunnel.downloadPct}%</span>
+                </div>
+                <div className="dl-track">
+                  <div className="dl-fill" style={{ width: `${Math.max(4, tunnel.downloadPct)}%` }} />
+                </div>
+              </div>
+            )}
+
+            {tunnel.status === "starting" && (
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  color: "var(--tier-vram)"
+                }}
+              >
+                <Loader2 size={14} className="spin" />
+                {tr(lang, "tunnelStarting")}
+              </div>
+            )}
+
+            {tunnel.status === "running" && tunnel.pairingCode && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "10px 12px",
+                  background: "rgba(0, 0, 0, 0.35)",
+                  border: "1px solid rgba(52, 211, 153, 0.32)",
+                  borderRadius: 9,
+                  flexWrap: "wrap"
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 11.5, color: "var(--status-ok)", marginBottom: 2 }}>
+                    {tr(lang, "tunnelReady")}
+                  </div>
+                  <div
+                    className="mono"
+                    style={{ fontSize: 12.5, wordBreak: "break-all", color: "var(--ink)" }}
+                  >
+                    {tunnel.pairingCode}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={() => void copy("tunnel-public", tunnel.pairingCode!)}
+                >
+                  {copiedId === "tunnel-public" ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedId === "tunnel-public" ? tr(lang, "copied") : tr(lang, "copyCode")}
+                </button>
+              </div>
+            )}
+
+            {tunnel.status === "error" && tunnel.error && (
+              <div className="alert-item err">{tunnel.error}</div>
+            )}
+          </div>
+
           {network.enabled && (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12, color: "var(--ink-subtle)" }}>{tr(lang, "tunnelLanHeader")}</div>
               {network.addresses.map((addr) => (
                 <div
                   key={addr.ip}
@@ -381,7 +568,7 @@ export function ConnectView({
                   </div>
                   <button
                     type="button"
-                    className="btn sm primary"
+                    className="btn sm"
                     onClick={() => void copy(addr.ip, addr.pairingCode)}
                   >
                     {copiedId === addr.ip ? <Check size={13} /> : <Copy size={13} />}

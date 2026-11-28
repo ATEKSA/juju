@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import fsp from "node:fs/promises";
 import { SimpleServer } from "../server.js";
+import { parsePairingInput } from "../engine/networkShare.js";
 
 test("SimpleServer rejects chat with 503 when stopped, then proxies live OpenAI/Anthropic + real agent tool_calls", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-server-test-"));
@@ -264,6 +265,105 @@ test("LlamaRunner recursively discovers nested custom/LM-Studio GGUFs, sums spli
     const found = data.local.filter((m) => m.localPath?.includes("lmstudio-fake-models"));
     assert.equal(found.length, 1); // Skipped shard 00002 and skipped mmproj!
     assert.match(found[0].name, /LMStudio-Test-Model/);
+  } finally {
+    await srv.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Cloudflare Tunnel proxied traffic from 127.0.0.1 enforces Bearer auth and blocks local files & chats", async () => {
+  const parsed = parsePairingInput("https://fast-gpu-demo.trycloudflare.com#smpl_test12345");
+  assert.equal(parsed.baseUrl, "https://fast-gpu-demo.trycloudflare.com");
+  assert.equal(parsed.token, "smpl_test12345");
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-tunnel-sec-test-"));
+  const srv = new SimpleServer({ rootDir: tmpDir, port: 11435, host: "127.0.0.1" });
+  await srv.init();
+
+  try {
+    // Host Mode OFF: tunnel request coming from 127.0.0.1 with CF headers must be blocked (403)
+    const blockedOff = await srv.inject({
+      method: "GET",
+      url: "/api/peer/info",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "fast-gpu-demo.trycloudflare.com",
+        "CF-Connecting-IP": "203.0.113.5",
+        "CF-Ray": "8a1b2c3d4e5f-WAW"
+      }
+    });
+    assert.equal(blockedOff.status, 403);
+
+    // Enable Host Mode
+    const enabled = await srv.inject({
+      method: "POST",
+      url: "/api/network/share",
+      headers: { "Content-Type": "application/json" },
+      body: { enabled: true }
+    });
+    const token = enabled.json<{ token: string }>().token;
+
+    // Wrong token via Cloudflare Tunnel -> 401
+    const wrongTok = await srv.inject({
+      method: "GET",
+      url: "/api/peer/info",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "fast-gpu-demo.trycloudflare.com",
+        "CF-Connecting-IP": "203.0.113.5",
+        Authorization: "Bearer wrong"
+      }
+    });
+    assert.equal(wrongTok.status, 401);
+
+    // Valid token via Cloudflare Tunnel on /api/peer/info -> 200
+    const okPeer = await srv.inject({
+      method: "GET",
+      url: "/api/peer/info",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "fast-gpu-demo.trycloudflare.com",
+        "CF-Connecting-IP": "203.0.113.5",
+        Authorization: `Bearer ${token}`
+      }
+    });
+    assert.equal(okPeer.status, 200);
+
+    // Valid token via Cloudflare Tunnel trying to access host workspace files or chats -> ALWAYS 403!
+    const blockedFile = await srv.inject({
+      method: "GET",
+      url: "/api/workspace/file?path=index.html",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "fast-gpu-demo.trycloudflare.com",
+        "CF-Connecting-IP": "203.0.113.5",
+        Authorization: `Bearer ${token}`
+      }
+    });
+    assert.equal(blockedFile.status, 403);
+
+    const blockedChats = await srv.inject({
+      method: "GET",
+      url: "/api/chats",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "fast-gpu-demo.trycloudflare.com",
+        Authorization: `Bearer ${token}`
+      }
+    });
+    assert.equal(blockedChats.status, 403);
+
+    // Spoofed localhost.evil.com Host header from 127.0.0.1 -> ALSO 403!
+    const spoofedHost = await srv.inject({
+      method: "GET",
+      url: "/api/chats",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "localhost.evil.com",
+        Authorization: `Bearer ${token}`
+      }
+    });
+    assert.equal(spoofedHost.status, 403);
   } finally {
     await srv.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });

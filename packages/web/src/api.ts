@@ -234,6 +234,12 @@ export const api = {
   rotateNetworkToken: () =>
     reqJson<NetworkShareConfig>("/api/network/rotate-token", { method: "POST" }),
 
+  startTunnel: () =>
+    reqJson<NetworkShareConfig>("/api/network/tunnel/start", { method: "POST" }),
+
+  stopTunnel: () =>
+    reqJson<NetworkShareConfig>("/api/network/tunnel/stop", { method: "POST" }),
+
   connectPeer: (pairingCode: string, token?: string) =>
     reqJson<{
       engine: EngineRuntimeState;
