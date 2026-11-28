@@ -5,6 +5,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import { SimpleServer } from "../server.js";
 import { parsePairingInput } from "../engine/networkShare.js";
+import { ThinkStreamParser } from "../workspace/thinkParser.js";
 
 test("SimpleServer rejects chat with 503 when stopped, then proxies live OpenAI/Anthropic + real agent tool_calls", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-server-test-"));
@@ -364,6 +365,126 @@ test("Cloudflare Tunnel proxied traffic from 127.0.0.1 enforces Bearer auth and 
       }
     });
     assert.equal(spoofedHost.status, 403);
+
+    // Peer model switching via /api/peer/select-model must reject unknown/un-downloaded modelId
+    const badModel = await srv.inject({
+      method: "POST",
+      url: "/api/peer/select-model",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        Host: "fast-gpu-demo.trycloudflare.com",
+        "CF-Connecting-IP": "203.0.113.5",
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: { modelId: "not-downloaded-id" }
+    });
+    assert.equal(badModel.status, 404);
+  } finally {
+    await srv.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ThinkStreamParser + streaming SSE splits <think>, emits live simple_stats, and runs Auto-PC multi-step tool loop", async () => {
+  // 1. Character-by-character <think> tag boundary stress test
+  const parser = new ThinkStreamParser();
+  const sample = "Префикс <think>Шаг 1: проверяю ПК.\nШаг 2: готово!</think>Итоговый ответ.";
+  let gotThink = "";
+  let gotContent = "";
+  for (const ch of sample) {
+    const res = parser.push(ch);
+    gotThink += res.thinking;
+    gotContent += res.content;
+  }
+  const tail = parser.flush();
+  gotThink += tail.thinking;
+  gotContent += tail.content;
+  assert.equal(gotThink, "Шаг 1: проверяю ПК.\nШаг 2: готово!");
+  assert.equal(gotContent, "Префикс Итоговый ответ.");
+
+  // 2. End-to-end streaming SSE with inline <think> + Auto-PC multi-step tool execution
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-v04-stream-test-"));
+  let callCount = 0;
+
+  const mockSseFetch: typeof fetch = async () => {
+    callCount += 1;
+    const enc = new TextEncoder();
+    const lines =
+      callCount === 1
+        ? [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "<thi" } }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "nk>Запишу заметку на ПК.</think>" } }] })}\n\n`,
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "tc_auto_1",
+                        function: {
+                          name: "write_file",
+                          arguments: JSON.stringify({ path: "auto-note.txt", content: "Привет от авто-агента!" })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })}\n\n`,
+            "data: [DONE]\n\n"
+          ]
+        : [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "Файл создан успешно." } }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Готово! Создал auto-note.txt." } }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], timings: { predicted_n: 28, predicted_per_second: 62.5 } })}\n\n`,
+            "data: [DONE]\n\n"
+          ];
+
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const l of lines) controller.enqueue(enc.encode(l));
+        controller.close();
+      }
+    });
+    return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  };
+
+  const srv = new SimpleServer({ rootDir: tmpDir, port: 0, host: "127.0.0.1", fetchImpl: mockSseFetch });
+  await srv.init();
+
+  try {
+    await srv.inject({
+      method: "POST",
+      url: "/api/engine/connect",
+      headers: { "Content-Type": "application/json" },
+      body: { upstreamUrl: "http://127.0.0.1:11436", modelName: "qwen3-8b" }
+    });
+
+    const res = await srv.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { "Content-Type": "application/json" },
+      body: {
+        model: "qwen3-8b",
+        stream: true,
+        agent_mode: true,
+        auto_pc_agent: true,
+        messages: [{ role: "user", content: "Создай auto-note.txt" }]
+      }
+    });
+    assert.equal(res.status, 200);
+    assert.equal(callCount, 2); // Executed write_file automatically & looped back to model!
+    assert.match(res.text, /Запишу заметку на ПК\./);
+    assert.match(res.text, /simple_tool_event/);
+    assert.match(res.text, /simple_stats/);
+    assert.match(res.text, /62\.5/);
+
+    const written = await srv.inject({ method: "GET", url: "/api/workspace/file?path=auto-note.txt" });
+    assert.equal(written.status, 200);
+    assert.equal(written.json<{ content: string }>().content, "Привет от авто-агента!");
   } finally {
     await srv.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });

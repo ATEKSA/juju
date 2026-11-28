@@ -9,6 +9,7 @@ import {
   type ClusterNode,
   type EngineRuntimeState,
   type GgufInspectionResult,
+  type RemotePeerModel,
   type TierPlan
 } from "@simple/shared";
 
@@ -623,25 +624,58 @@ export class LlamaRunner {
     peerName: string;
     modelId: string;
     modelName: string;
+    remoteModels?: RemotePeerModel[];
+    remoteEngineStatus?: EngineRuntimeState["status"];
   }): Promise<EngineRuntimeState> {
     await this.stop();
     this.remoteAuthToken = params.token || null;
     const cleaned = params.baseUrl.replace(/\/+$/, "");
+    const remoteStatus = params.remoteEngineStatus ?? "running";
     this.state = {
       ...this.state,
-      status: "running",
+      status: remoteStatus === "starting" ? "starting" : "running",
       mode: "remote-peer",
       activeModelId: params.modelId,
       activeModelName: `${params.modelName} @ ${params.peerName}`,
       activeModelPath: null,
       upstreamUrl: cleaned,
       remotePeerName: params.peerName,
+      remoteModels: params.remoteModels ?? [],
+      remoteEngineStatus: remoteStatus,
       pid: null,
       startedAt: Date.now(),
       lastError: null,
       lastCommand: `remote-peer -> ${cleaned}`
     };
     this.log("info", `Подключён удалённый ПК (Remote GPU): ${params.peerName} (${cleaned})`);
+    return this.getState();
+  }
+
+  updateRemotePeerState(patch: {
+    activeModelId?: string;
+    activeModelName?: string;
+    remoteModels?: RemotePeerModel[];
+    remoteEngineStatus?: EngineRuntimeState["status"];
+    status?: EngineRuntimeState["status"];
+    lastError?: string | null;
+  }): EngineRuntimeState {
+    if (this.state.mode !== "remote-peer") return this.getState();
+    const peerSuffix = this.state.remotePeerName ? ` @ ${this.state.remotePeerName}` : "";
+    const nextModelName = patch.activeModelName
+      ? patch.activeModelName.includes(" @ ")
+        ? patch.activeModelName
+        : `${patch.activeModelName}${peerSuffix}`
+      : this.state.activeModelName;
+
+    this.state = {
+      ...this.state,
+      ...(patch.activeModelId !== undefined ? { activeModelId: patch.activeModelId } : {}),
+      activeModelName: nextModelName,
+      ...(patch.remoteModels !== undefined ? { remoteModels: patch.remoteModels } : {}),
+      ...(patch.remoteEngineStatus !== undefined ? { remoteEngineStatus: patch.remoteEngineStatus } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.lastError !== undefined ? { lastError: patch.lastError } : {})
+    };
     return this.getState();
   }
 
@@ -659,6 +693,14 @@ export class LlamaRunner {
     }
     this.state.pid = null;
     this.state.status = "stopped";
+    if (this.state.mode === "remote-peer") {
+      this.state.mode = "llama-server";
+      this.state.remotePeerName = null;
+      this.state.remoteModels = [];
+      this.state.remoteEngineStatus = undefined;
+      this.state.upstreamUrl = null;
+      this.remoteAuthToken = null;
+    }
     return this.getState();
   }
 

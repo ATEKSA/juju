@@ -6,6 +6,7 @@ import {
   MessageSquareCode,
   Play,
   Plug,
+  RefreshCw,
   Square,
   Wifi
 } from "lucide-react";
@@ -230,6 +231,26 @@ export function App() {
     setState((prev) => (prev ? { ...prev, engine: res.engine } : prev));
   };
 
+  const handleSelectPeerModel = async (modelId: string) => {
+    setActionMsg(tr(lang, "friendSwitching"));
+    try {
+      const res = await api.selectPeerModel(modelId);
+      setState((prev) => (prev ? { ...prev, engine: res.engine } : prev));
+      setTimeout(() => setActionMsg(null), 4000);
+    } catch (err) {
+      setActionMsg((err as Error).message);
+    }
+  };
+
+  const handleRefreshPeerModels = async () => {
+    try {
+      const res = await api.refreshPeerModels();
+      setState((prev) => (prev ? { ...prev, engine: res.engine } : prev));
+    } catch (err) {
+      setActionMsg((err as Error).message);
+    }
+  };
+
   const handleEngineUpdated = (engine: EngineRuntimeState) => {
     setState((prev) => (prev ? { ...prev, engine } : prev));
   };
@@ -286,28 +307,62 @@ export function App() {
         </div>
 
         <div className="rail-controls">
-          <select
-            className="select"
-            style={{ maxWidth: 320 }}
-            value={activeModelId}
-            onChange={(e) => handleModelChange(e.target.value)}
-            aria-label="Active model"
-          >
-            {state.models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.provider === "LM Studio" ? "[LM Studio] " : m.localPath ? "[Local] " : ""}
-                {m.name}
-              </option>
-            ))}
-          </select>
+          {engine.mode === "remote-peer" ? (
+            <>
+              <span className="pill ssd-stream" title={engine.remotePeerName ?? ""}>
+                <Wifi size={12} /> {tr(lang, "remoteBadge")}
+              </span>
+              {engine.remoteModels && engine.remoteModels.length > 0 ? (
+                <select
+                  className="select"
+                  style={{ maxWidth: 340 }}
+                  value={engine.activeModelId ?? engine.remoteModels[0].id}
+                  onChange={(e) => void handleSelectPeerModel(e.target.value)}
+                  aria-label="Friend PC active model"
+                >
+                  {engine.remoteModels.map((rm) => (
+                    <option key={rm.id} value={rm.id}>
+                      {rm.active ? "● " : ""}
+                      {rm.provider === "LM Studio" ? "[LM Studio] " : ""}
+                      {rm.name} ({rm.fileSizeGb}G)
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="pill good">{engine.activeModelName || "Remote GPU"}</span>
+              )}
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void handleRefreshPeerModels()}
+                title={tr(lang, "refresh")}
+              >
+                <RefreshCw size={12} />
+              </button>
+              {engine.lastTokPerSec > 0 && (
+                <span className="pill mono">{engine.lastTokPerSec} tok/s</span>
+              )}
+            </>
+          ) : (
+            <>
+              <select
+                className="select"
+                style={{ maxWidth: 320 }}
+                value={activeModelId}
+                onChange={(e) => handleModelChange(e.target.value)}
+                aria-label="Active model"
+              >
+                {state.models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.provider === "LM Studio" ? "[LM Studio] " : m.localPath ? "[Local] " : ""}
+                    {m.name}
+                  </option>
+                ))}
+              </select>
 
-          <span className={`pill ${currentPlan.fitVerdict}`}>{currentPlan.fitLabel}</span>
-          <span className="pill mono">~{currentPlan.performance.estDecodeTokPerSec} tok/s</span>
-
-          {engine.mode === "remote-peer" && (
-            <span className="pill ssd-stream">
-              <Wifi size={12} /> {tr(lang, "remoteBadge")}
-            </span>
+              <span className={`pill ${currentPlan.fitVerdict}`}>{currentPlan.fitLabel}</span>
+              <span className="pill mono">~{currentPlan.performance.estDecodeTokPerSec} tok/s</span>
+            </>
           )}
         </div>
 
@@ -430,6 +485,8 @@ export function App() {
                 onInstallRuntime={(b) => void handleInstallRuntime(b)}
                 onDownloadModel={(id) => void handleDownloadModel({ modelId: id })}
                 onLaunchModel={(id) => void handleLaunchEngine(id)}
+                onSelectPeerModel={(id) => void handleSelectPeerModel(id)}
+                onRefreshPeerModels={() => void handleRefreshPeerModels()}
                 onOpenTab={(t) => setView(t)}
               />
             )}
@@ -502,6 +559,8 @@ export function App() {
                 }
                 onEngineUpdated={handleEngineUpdated}
                 onNetworkUpdated={handleNetworkUpdated}
+                onSelectPeerModel={(id) => void handleSelectPeerModel(id)}
+                onRefreshPeerModels={() => void handleRefreshPeerModels()}
                 onClusterUpdated={(nodes, worker) =>
                   setState((prev) =>
                     prev

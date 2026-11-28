@@ -16,6 +16,15 @@ export interface HfRepoFile {
   downloadUrl: string;
 }
 
+export interface HfModelSearchItem {
+  id: string;
+  downloads: number;
+  likes: number;
+  lastModified?: string;
+  tags: string[];
+  uncensored: boolean;
+}
+
 export class DownloadManager {
   private tasks = new Map<string, DownloadTaskState>();
   private controllers = new Map<string, AbortController>();
@@ -116,10 +125,50 @@ export class DownloadManager {
     }
   }
 
+  async searchHfGgufModels(query: string, limit = 24): Promise<HfModelSearchItem[]> {
+    const q = query.trim();
+    const url = new URL("https://huggingface.co/api/models");
+    if (q) url.searchParams.set("search", q);
+    url.searchParams.set("filter", "gguf");
+    url.searchParams.set("sort", "downloads");
+    url.searchParams.set("direction", "-1");
+    url.searchParams.set("limit", String(Math.min(40, Math.max(5, limit))));
+
+    const res = await fetch(url.toString(), {
+      headers: { "User-Agent": "SiMplE-MoE-Studio" },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!res.ok) {
+      throw new Error(`Hugging Face API ответил статусом ${res.status}`);
+    }
+    const items = (await res.json()) as Array<{
+      id: string;
+      downloads?: number;
+      likes?: number;
+      lastModified?: string;
+      tags?: string[];
+    }>;
+
+    return items
+      .filter((m) => typeof m.id === "string" && m.id.includes("/"))
+      .map((m) => {
+        const hay = `${m.id} ${(m.tags ?? []).join(" ")}`.toLowerCase();
+        return {
+          id: m.id,
+          downloads: Number(m.downloads ?? 0),
+          likes: Number(m.likes ?? 0),
+          lastModified: m.lastModified,
+          tags: (m.tags ?? []).slice(0, 8),
+          uncensored: /uncensored|abliterated|dolphin|heretic|venice|obliterated|josiefied/i.test(hay)
+        };
+      });
+  }
+
   async listHfGgufFiles(hfRepo: string): Promise<HfRepoFile[]> {
     const cleanRepo = hfRepo.trim().replace(/^https?:\/\/huggingface\.co\//i, "").replace(/\/+$/, "");
-    const res = await fetch(`https://huggingface.co/api/models/${cleanRepo}/tree/main`, {
-      headers: { "User-Agent": "SiMplE-MoE-Studio" }
+    const res = await fetch(`https://huggingface.co/api/models/${cleanRepo}/tree/main?recursive=true`, {
+      headers: { "User-Agent": "SiMplE-MoE-Studio" },
+      signal: AbortSignal.timeout(12000)
     });
     if (!res.ok) {
       throw new Error(`Hugging Face API ответил статусом ${res.status} для ${cleanRepo}`);

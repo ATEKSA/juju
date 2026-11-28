@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   Code2,
+  Cpu,
   Download,
   ExternalLink,
   Eye,
@@ -21,6 +23,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Square,
   Trash2,
   Wifi,
   Wrench,
@@ -50,6 +53,8 @@ interface Props {
   onInstallRuntime: (backend: "vulkan" | "cuda" | "cpu") => void;
   onDownloadModel: (modelId: string) => void;
   onLaunchModel: (modelId: string) => void;
+  onSelectPeerModel: (modelId: string) => void;
+  onRefreshPeerModels: () => void;
   onOpenTab: (tab: "models" | "connect") => void;
 }
 
@@ -63,6 +68,8 @@ export function StudioView({
   onInstallRuntime,
   onDownloadModel,
   onLaunchModel,
+  onSelectPeerModel,
+  onRefreshPeerModels,
   onOpenTab
 }: Props) {
   const [chats, setChats] = useState<SavedChatSession[]>(initialChats);
@@ -71,10 +78,12 @@ export function StudioView({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [agentMode, setAgentMode] = useState(true);
+  const [autoPcAgent, setAutoPcAgent] = useState(true);
   const [fastMode, setFastMode] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showDrawer, setShowDrawer] = useState(true);
   const [drawerTab, setDrawerTab] = useState<"preview" | "youtube" | "files" | "approvals">("preview");
+  const abortRef = useRef<AbortController | null>(null);
 
   // Workspace
   const [tree, setTree] = useState<WorkspaceNode[]>([]);
@@ -186,6 +195,11 @@ export function StudioView({
     }
   };
 
+  const handleStopStreaming = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  };
+
   const handleSend = async (customText?: string) => {
     const text = (customText ?? input).trim();
     if (!text || streaming) return;
@@ -200,13 +214,17 @@ export function StudioView({
       content: "",
       thinking: "",
       toolLog: [],
+      approvalIds: [],
       createdAt: now + 1
     };
 
     let currentMsgs = [...baseHistory, draftAssistant];
     setMessages(currentMsgs);
-    setInput("");
+    if (!customText) setInput("");
     setStreaming(true);
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
 
     let currentChatId = activeChatId;
     try {
@@ -215,21 +233,31 @@ export function StudioView({
       // continue even if disk save fails
     }
 
+    let touchedFiles = false;
     try {
       await streamChatCompletion({
-        model: activeModelId,
+        model: engine.mode === "remote-peer" && engine.activeModelId ? engine.activeModelId : activeModelId,
         agentMode,
+        autoPcAgent: agentMode && autoPcAgent,
         fastMode,
         uiLang: lang,
+        signal: ctrl.signal,
         messages: baseHistory.map((m) => ({ role: m.role, content: m.content })),
-        onDelta: ({ content, thinking, approval, toolEvent, youtubeEmbedUrl }) => {
+        onDelta: ({ content, thinking, stats, approval, toolEvent, youtubeEmbedUrl }) => {
+          if (toolEvent && ["write_file", "edit_file", "delete_file", "move_file"].includes(toolEvent.tool)) {
+            touchedFiles = true;
+          }
           currentMsgs = currentMsgs.map((m) =>
             m.id === assistantId
               ? {
                   ...m,
                   content: m.content + (content ?? ""),
                   thinking: (m.thinking ?? "") + (thinking ?? ""),
+                  stats: stats ?? m.stats,
                   approvalId: approval?.id ?? m.approvalId,
+                  approvalIds: approval
+                    ? [...(m.approvalIds ?? []), approval.id]
+                    : m.approvalIds,
                   youtubeEmbedUrl: youtubeEmbedUrl ?? m.youtubeEmbedUrl,
                   toolLog: toolEvent ? [...(m.toolLog ?? []), toolEvent] : m.toolLog
                 }
@@ -248,19 +276,28 @@ export function StudioView({
         }
       });
     } catch (err) {
-      currentMsgs = currentMsgs.map((m) =>
-        m.id === assistantId
-          ? { ...m, content: `**Error:** ${(err as Error).message}` }
-          : m
-      );
-      setMessages(currentMsgs);
+      const e = err as Error;
+      if (e.name !== "AbortError") {
+        currentMsgs = currentMsgs.map((m) =>
+          m.id === assistantId
+            ? { ...m, content: m.content ? `${m.content}\n\n**Error:** ${e.message}` : `**Error:** ${e.message}` }
+            : m
+        );
+        setMessages(currentMsgs);
+      }
     } finally {
+      abortRef.current = null;
       setStreaming(false);
+      if (touchedFiles) {
+        void loadWorkspace();
+        if (selectedFile) void openFile(selectedFile);
+        setPreviewNonce((n) => n + 1);
+      }
       void persistSession(currentChatId, currentMsgs, text).catch(() => undefined);
     }
   };
 
-  const handleApproval = async (id: string, decision: "approve" | "deny") => {
+  const handleApproval = async (id: string, decision: "approve" | "deny", continueWithAi = true) => {
     const updated =
       decision === "approve" ? await api.approveAction(id) : await api.denyAction(id);
     setApprovals((prev) => prev.map((a) => (a.id === id ? updated : a)));
@@ -268,6 +305,15 @@ export function StudioView({
       await loadWorkspace();
       if (selectedFile) await openFile(selectedFile);
       setPreviewNonce((n) => n + 1);
+      // Feed the real tool result back to the AI so the agent doesn't stop dead on errors or next steps!
+      if (continueWithAi && isEngineReady && !streaming && updated.result) {
+        const statusWord = updated.status === "failed" ? "ERROR" : "OK";
+        const feedback =
+          lang === "en"
+            ? `[Tool result · ${updated.toolName} · ${statusWord}]\n${updated.result}\nContinue the task based on this output.`
+            : `[Результат инструмента · ${updated.toolName} · ${statusWord}]\n${updated.result}\nПродолжи задачу с учётом этого вывода (если была ошибка — найди причину и исправь).`;
+        void handleSend(feedback);
+      }
     }
   };
 
@@ -419,7 +465,7 @@ export function StudioView({
       {/* Center: Chat + Agent Approvals */}
       <div className="chat-pane">
         <div className="chat-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn sm"
@@ -432,25 +478,64 @@ export function StudioView({
             <span style={{ fontWeight: 600, fontSize: 13.5, whiteSpace: "nowrap" }}>
               {tr(lang, "localChatTitle")}
             </span>
-            {engine.mode === "remote-peer" && (
-              <span className="pill ssd-stream" title={engine.remotePeerName ?? ""}>
-                <Wifi size={12} /> {tr(lang, "remoteBadge")}
+            {engine.mode === "remote-peer" ? (
+              <>
+                <span className="pill ssd-stream" title={engine.remotePeerName ?? ""}>
+                  <Wifi size={12} /> {tr(lang, "remoteBadge")}
+                </span>
+                {engine.remoteModels && engine.remoteModels.length > 0 ? (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <select
+                      className="select"
+                      style={{ height: 27, padding: "2px 8px", fontSize: 12, maxWidth: 230 }}
+                      value={engine.activeModelId ?? engine.remoteModels[0].id}
+                      disabled={engine.status === "starting"}
+                      onChange={(e) => onSelectPeerModel(e.target.value)}
+                    >
+                      {engine.remoteModels.map((rm) => (
+                        <option key={rm.id} value={rm.id}>
+                          {rm.provider === "LM Studio" ? "[LM] " : ""}
+                          {rm.name} ({rm.fileSizeGb}G)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={onRefreshPeerModels}
+                      title={tr(lang, "refresh")}
+                    >
+                      <RefreshCw size={11} />
+                    </button>
+                  </div>
+                ) : (
+                  <span className={`pill ${isEngineReady ? "optimal" : "tight"}`}>
+                    {engine.status === "starting"
+                      ? tr(lang, "friendSwitching")
+                      : engine.activeModelName || tr(lang, "engineRunning")}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className={`pill ${isEngineReady ? "optimal" : "tight"}`}>
+                {engine.status === "running" && (engine.activeModelName || tr(lang, "engineRunning"))}
+                {engine.status === "starting" && tr(lang, "engineStarting")}
+                {engine.status === "stopped" && tr(lang, "engineStopped")}
+                {engine.status === "error" && tr(lang, "engineError")}
               </span>
             )}
-            <span className={`pill ${isEngineReady ? "optimal" : "tight"}`}>
-              {engine.status === "running" && (engine.activeModelName || tr(lang, "engineRunning"))}
-              {engine.status === "starting" && tr(lang, "engineStarting")}
-              {engine.status === "stopped" && tr(lang, "engineStopped")}
-              {engine.status === "error" && tr(lang, "engineError")}
-            </span>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
               className={`btn sm ${fastMode ? "primary" : ""}`}
               onClick={() => setFastMode((v) => !v)}
-              title="Disable slow thinking tokens for instant replies"
+              title={
+                lang === "en"
+                  ? "Disable reasoning tokens for instant replies (OFF = show full thinking)"
+                  : "Отключает длинные рассуждения для мгновенных ответов (ВЫКЛ = показывать рассуждения)"
+              }
             >
               <Zap size={12} />
               {fastMode ? tr(lang, "fastOn") : tr(lang, "fastOff")}
@@ -462,6 +547,21 @@ export function StudioView({
             >
               {agentMode ? tr(lang, "agentOn") : tr(lang, "agentOff")}
             </button>
+            {agentMode && (
+              <button
+                type="button"
+                className={`btn sm ${autoPcAgent ? "accent" : ""}`}
+                onClick={() => setAutoPcAgent((v) => !v)}
+                title={
+                  lang === "en"
+                    ? "Allow the agent to run PowerShell, edit files, and open apps on YOUR PC autonomously (up to 10 steps)"
+                    : "Разрешить агенту автономно выполнять PowerShell, работать с файлами и запускать программы на ТВОЁМ ПК (до 10 шагов)"
+                }
+              >
+                <Cpu size={12} />
+                {autoPcAgent ? tr(lang, "autoPcOn") : tr(lang, "autoPcOff")}
+              </button>
+            )}
             <button
               type="button"
               className="btn sm"
@@ -595,10 +695,18 @@ export function StudioView({
             </div>
           )}
 
-          {messages.map((msg) => {
-            const linkedApproval = msg.approvalId
-              ? approvals.find((a) => a.id === msg.approvalId)
-              : undefined;
+          {messages.map((msg, msgIdx) => {
+            const isLatestStreaming = streaming && msgIdx === messages.length - 1 && msg.role === "assistant";
+            const isActivelyThinking = Boolean(isLatestStreaming && msg.thinking && !msg.content);
+            const linkedIds =
+              msg.approvalIds && msg.approvalIds.length > 0
+                ? msg.approvalIds
+                : msg.approvalId
+                  ? [msg.approvalId]
+                  : [];
+            const linkedApprovals = linkedIds
+              .map((id) => approvals.find((a) => a.id === id))
+              .filter((a): a is PendingToolApproval => Boolean(a));
 
             return (
               <div key={msg.id} className={`msg ${msg.role}`}>
@@ -610,23 +718,71 @@ export function StudioView({
                         : "Вы"
                       : engine.activeModelName ?? "SiMplE"}
                   </span>
+
+                  {msg.role === "assistant" && msg.stats && (
+                    <span className={`msg-stats mono ${isLatestStreaming ? "live" : ""}`}>
+                      {isLatestStreaming && <span className="dot ok" style={{ marginRight: 0 }} />}
+                      <span>
+                        {msg.stats.totalTokens} {tr(lang, "tokUnit")}
+                      </span>
+                      {msg.stats.thinkingTokens > 0 && (
+                        <span style={{ color: "#c4b5fd" }}>
+                          ({msg.stats.thinkingTokens} {tr(lang, "thinkUnit")})
+                        </span>
+                      )}
+                      <span>· {msg.stats.tokPerSec} tok/s</span>
+                      <span>· {msg.stats.elapsedSec}s</span>
+                      {msg.stats.promptTokens ? (
+                        <span style={{ color: "var(--ink-subtle)" }}>
+                          · ctx {msg.stats.promptTokens >= 1000
+                            ? `${(msg.stats.promptTokens / 1000).toFixed(1)}K`
+                            : msg.stats.promptTokens}
+                        </span>
+                      ) : null}
+                    </span>
+                  )}
                 </div>
 
                 {msg.toolLog && msg.toolLog.length > 0 && (
                   <div className="tool-pills">
-                    {msg.toolLog.map((tl, idx) => (
-                      <span key={idx} className={`tool-pill ${tl.ok ? "ok" : "err"}`}>
-                        <Wrench size={11} />
-                        {tl.summary}
-                      </span>
-                    ))}
+                    {msg.toolLog.map((tl, idx) =>
+                      tl.output ? (
+                        <details key={idx} className={`tool-event-details ${tl.ok ? "ok" : "err"}`}>
+                          <summary>
+                            <Wrench size={11} />
+                            <span>{tl.summary}</span>
+                          </summary>
+                          <pre className="tool-event-pre mono">{tl.output}</pre>
+                        </details>
+                      ) : (
+                        <span key={idx} className={`tool-pill ${tl.ok ? "ok" : "err"}`}>
+                          <Wrench size={11} />
+                          {tl.summary}
+                        </span>
+                      )
+                    )}
                   </div>
                 )}
 
                 {msg.thinking && (
-                  <details className="thinking-box">
-                    <summary>{tr(lang, "thinkingTitle")}</summary>
-                    <div style={{ marginTop: 6, whiteSpace: "pre-wrap" }}>{msg.thinking}</div>
+                  <details
+                    className={`thinking-box ${isActivelyThinking ? "live" : ""}`}
+                    open={isActivelyThinking || (isLatestStreaming && !msg.stats?.done)}
+                  >
+                    <summary>
+                      <Brain size={13} />
+                      <span>
+                        {isActivelyThinking ? tr(lang, "thinkingLive") : tr(lang, "thinkingTitle")}
+                      </span>
+                      {msg.stats && msg.stats.thinkingTokens > 0 && (
+                        <span className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
+                          · {msg.stats.thinkingTokens} {tr(lang, "tokUnit")}
+                        </span>
+                      )}
+                    </summary>
+                    <div style={{ marginTop: 7, whiteSpace: "pre-wrap", lineHeight: 1.55 }}>
+                      {msg.thinking}
+                    </div>
                   </details>
                 )}
 
@@ -635,17 +791,20 @@ export function StudioView({
                     msg.content
                   ) : (
                     <MarkdownBody
-                      text={msg.content || (streaming ? "..." : "")}
+                      text={msg.content || (isLatestStreaming ? (msg.thinking ? "" : "...") : "")}
                       onApplyHtml={(html) => void handleApplyHtmlQuick(html)}
                     />
                   )}
                 </div>
 
-                {linkedApproval && (
-                  <div className={`approval-card ${linkedApproval.status}`}>
+                {linkedApprovals.map((linkedApproval) => (
+                  <div key={linkedApproval.id} className={`approval-card ${linkedApproval.status}`}>
                     <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                       <strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <ShieldAlert size={14} color="var(--tier-ram)" />
+                        <ShieldAlert
+                          size={14}
+                          color={linkedApproval.status === "failed" ? "var(--status-err)" : "var(--tier-ram)"}
+                        />
                         {tr(lang, "agentRequest")}: {linkedApproval.summary}
                       </strong>
                       <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
@@ -653,7 +812,14 @@ export function StudioView({
                       </span>
                     </div>
                     <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                      {String(linkedApproval.args.path ?? linkedApproval.args.url ?? linkedApproval.args.command ?? "")}
+                      {String(
+                        linkedApproval.args.path ??
+                          linkedApproval.args.url ??
+                          linkedApproval.args.command ??
+                          linkedApproval.args.target ??
+                          linkedApproval.args.from ??
+                          ""
+                      )}
                     </div>
                     {linkedApproval.status === "pending" ? (
                       <div className="approval-actions">
@@ -675,12 +841,24 @@ export function StudioView({
                         </button>
                       </div>
                     ) : (
-                      <div style={{ fontSize: 12.5, color: "var(--status-ok)" }}>
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 12,
+                          whiteSpace: "pre-wrap",
+                          color:
+                            linkedApproval.status === "failed"
+                              ? "var(--status-err)"
+                              : linkedApproval.status === "denied"
+                                ? "var(--ink-subtle)"
+                                : "var(--status-ok)"
+                        }}
+                      >
                         {linkedApproval.result}
                       </div>
                     )}
                   </div>
-                )}
+                ))}
               </div>
             );
           })}
@@ -728,16 +906,28 @@ export function StudioView({
                 }
               }}
             />
-            <button
-              type="button"
-              className="btn primary"
-              style={{ height: 44 }}
-              disabled={streaming || !input.trim() || !isEngineReady}
-              onClick={() => void handleSend()}
-            >
-              <Send size={14} />
-              {tr(lang, "send")}
-            </button>
+            {streaming ? (
+              <button
+                type="button"
+                className="btn danger"
+                style={{ height: 44 }}
+                onClick={handleStopStreaming}
+              >
+                <Square size={14} />
+                {tr(lang, "stopGen")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn primary"
+                style={{ height: 44 }}
+                disabled={!input.trim() || !isEngineReady}
+                onClick={() => void handleSend()}
+              >
+                <Send size={14} />
+                {tr(lang, "send")}
+              </button>
+            )}
           </div>
         </div>
       </div>

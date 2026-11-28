@@ -4,10 +4,12 @@ import type {
   EngineRuntimeState,
   GgufInspectionResult,
   HardwareProfile,
+  MessageTokenStats,
   ModelSpec,
   NetworkShareConfig,
   PendingToolApproval,
   PlanOptions,
+  RemotePeerModel,
   SavedChatSession,
   TelemetrySnapshot,
   TierPlan,
@@ -68,6 +70,15 @@ export interface HfRepoFile {
   path: string;
   size: number;
   downloadUrl: string;
+}
+
+export interface HfModelSearchItem {
+  id: string;
+  downloads: number;
+  likes: number;
+  lastModified?: string;
+  tags: string[];
+  uncensored: boolean;
 }
 
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -140,6 +151,11 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ backend })
     }),
+
+  searchHfModels: (q: string, limit = 24) =>
+    reqJson<{ query: string; items: HfModelSearchItem[] }>(
+      `/api/hf/search?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
 
   listHfFiles: (repo: string) =>
     reqJson<{ repo: string; files: HfRepoFile[] }>(`/api/hf/files?repo=${encodeURIComponent(repo)}`),
@@ -243,11 +259,27 @@ export const api = {
   connectPeer: (pairingCode: string, token?: string) =>
     reqJson<{
       engine: EngineRuntimeState;
-      peerInfo: { hostName: string; gpuName: string; vramGb: number; activeModelName: string };
+      peerInfo: {
+        hostName: string;
+        gpuName: string;
+        vramGb: number;
+        activeModelName: string;
+        models?: RemotePeerModel[];
+      };
     }>("/api/network/connect-peer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pairingCode, token })
+    }),
+
+  refreshPeerModels: () =>
+    reqJson<{ engine: EngineRuntimeState; models: RemotePeerModel[] }>("/api/network/peer/models"),
+
+  selectPeerModel: (modelId: string) =>
+    reqJson<{ engine: EngineRuntimeState; models: RemotePeerModel[] }>("/api/network/peer/select-model", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ modelId })
     }),
 
   // Workspace
@@ -285,24 +317,29 @@ export async function streamChatCompletion(params: {
   model: string;
   messages: Array<{ role: "user" | "assistant" | "system"; content: string }>;
   agentMode: boolean;
+  autoPcAgent: boolean;
   fastMode: boolean;
   uiLang: "ru" | "en";
+  signal?: AbortSignal;
   onDelta: (delta: {
     content?: string;
     thinking?: string;
+    stats?: MessageTokenStats;
     approval?: PendingToolApproval;
-    toolEvent?: { tool: string; summary: string; ok: boolean };
+    toolEvent?: { tool: string; summary: string; ok: boolean; output?: string };
     youtubeEmbedUrl?: string;
   }) => void;
 }): Promise<void> {
   const res = await fetch("/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: params.signal,
     body: JSON.stringify({
       model: params.model,
       messages: params.messages,
       stream: true,
       agent_mode: params.agentMode,
+      auto_pc_agent: params.autoPcAgent,
       fast_mode: params.fastMode,
       ui_lang: params.uiLang
     })
@@ -338,14 +375,16 @@ export async function streamChatCompletion(params: {
       try {
         const parsed = JSON.parse(dataStr) as {
           choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
+          simple_stats?: MessageTokenStats;
           simple_approval?: PendingToolApproval;
-          simple_tool_event?: { tool: string; summary: string; ok: boolean };
+          simple_tool_event?: { tool: string; summary: string; ok: boolean; output?: string };
           simple_youtube_embed?: string;
         };
         const delta = parsed.choices?.[0]?.delta;
         if (
           delta?.content ||
           delta?.reasoning_content ||
+          parsed.simple_stats ||
           parsed.simple_approval ||
           parsed.simple_tool_event ||
           parsed.simple_youtube_embed
@@ -353,6 +392,7 @@ export async function streamChatCompletion(params: {
           params.onDelta({
             content: delta?.content,
             thinking: delta?.reasoning_content,
+            stats: parsed.simple_stats,
             approval: parsed.simple_approval,
             toolEvent: parsed.simple_tool_event,
             youtubeEmbedUrl: parsed.simple_youtube_embed

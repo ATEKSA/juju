@@ -2,9 +2,12 @@ import { useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
+  Flame,
   FolderPlus,
   FolderSearch,
+  Globe,
   HardDrive,
+  Heart,
   Play,
   Search,
   SlidersHorizontal,
@@ -18,7 +21,7 @@ import {
   type HardwareProfile,
   type ModelSpec
 } from "@simple/shared";
-import { api, type HfRepoFile, type ModelDirEntry } from "../api";
+import { api, type HfModelSearchItem, type HfRepoFile, type ModelDirEntry } from "../api";
 import { tr, type Lang } from "../i18n";
 
 interface Props {
@@ -64,9 +67,12 @@ export function ModelsView({
   const [newDirPath, setNewDirPath] = useState("");
   const [dirErr, setDirErr] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
-  const [category, setCategory] = useState<"all" | "downloaded" | "fast" | "coding" | "moe">("all");
+  const [category, setCategory] = useState<"all" | "downloaded" | "uncensored" | "fast" | "coding" | "moe">("all");
 
-  const [hfRepoInput, setHfRepoInput] = useState("unsloth/Qwen3-4B-GGUF");
+  const [hfQuery, setHfQuery] = useState("");
+  const [hfSearchItems, setHfSearchItems] = useState<HfModelSearchItem[]>([]);
+  const [hfSearching, setHfSearching] = useState(false);
+  const [hfSelectedRepo, setHfSelectedRepo] = useState<string | null>(null);
   const [hfFiles, setHfFiles] = useState<HfRepoFile[]>([]);
   const [hfLoading, setHfLoading] = useState(false);
   const [hfErr, setHfErr] = useState<string | null>(null);
@@ -114,12 +120,13 @@ export function ModelsView({
     onModelsUpdated(res.all, undefined, res.modelDirs);
   };
 
-  const handleBrowseHf = async () => {
-    if (!hfRepoInput.trim()) return;
+  const handleInspectHfRepo = async (repoId: string) => {
+    setHfSelectedRepo(repoId);
     setHfLoading(true);
     setHfErr(null);
+    setHfFiles([]);
     try {
-      const res = await api.listHfFiles(hfRepoInput.trim());
+      const res = await api.listHfFiles(repoId);
       setHfFiles(res.files);
       if (res.files.length === 0) setHfErr("В этом репозитории не найдено .gguf файлов.");
     } catch (err) {
@@ -129,8 +136,48 @@ export function ModelsView({
     }
   };
 
+  const handleSearchHf = async (queryOverride?: string) => {
+    const q = (queryOverride ?? hfQuery).trim();
+    if (queryOverride !== undefined) setHfQuery(queryOverride);
+    setHfErr(null);
+
+    // If user pasted an exact owner/repo or huggingface.co link, inspect its .gguf files directly
+    if (q.includes("/") && !q.includes(" ")) {
+      await handleInspectHfRepo(q);
+      return;
+    }
+
+    setHfSearching(true);
+    setHfFiles([]);
+    setHfSelectedRepo(null);
+    try {
+      const res = await api.searchHfModels(q, 24);
+      setHfSearchItems(res.items);
+      if (res.items.length === 0) {
+        setHfErr(
+          lang === "en"
+            ? `No GGUF models found on Hugging Face for "${q}".`
+            : `На Hugging Face ничего не найдено по запросу «${q}».`
+        );
+      }
+    } catch (err) {
+      setHfErr((err as Error).message);
+    } finally {
+      setHfSearching(false);
+    }
+  };
+
+  const fmtCount = (n: number) =>
+    n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
+
   const filteredModels = models.filter((m) => {
     if (category === "downloaded" && !m.localPath) return false;
+    if (
+      category === "uncensored" &&
+      !(m.uncensored || /uncensored|abliterated|dolphin|venice|heretic/i.test(`${m.name} ${m.notes}`))
+    ) {
+      return false;
+    }
     if (category === "fast" && m.fileSizeGb > 5.2) return false;
     if (category === "coding" && !/coder|qwen3|inkling|gpt-oss/i.test(`${m.name} ${m.notes}`)) return false;
     if (category === "moe" && !m.isMoE) return false;
@@ -140,7 +187,8 @@ export function ModelsView({
         m.name.toLowerCase().includes(q) ||
         m.family.toLowerCase().includes(q) ||
         m.provider.toLowerCase().includes(q) ||
-        m.notes.toLowerCase().includes(q)
+        m.notes.toLowerCase().includes(q) ||
+        (m.uncensored && /uncensored|без цензур|abliterated/i.test(q))
       );
     }
     return true;
@@ -277,6 +325,7 @@ export function ModelsView({
             [
               ["all", tr(lang, "filterAll")],
               ["downloaded", tr(lang, "filterDownloaded")],
+              ["uncensored", tr(lang, "filterUncensored")],
               ["fast", tr(lang, "filterFast")],
               ["coding", tr(lang, "filterCoding")],
               ["moe", tr(lang, "filterMoe")]
@@ -288,6 +337,7 @@ export function ModelsView({
               className={`btn sm ${category === id ? "primary" : ""}`}
               onClick={() => setCategory(id)}
             >
+              {id === "uncensored" && <Flame size={12} />}
               {label}
             </button>
           ))}
@@ -316,6 +366,11 @@ export function ModelsView({
                     <td>
                       <div style={{ fontWeight: 600 }}>
                         {m.name}
+                        {m.uncensored && (
+                          <span className="pill uncensored" style={{ marginLeft: 8 }}>
+                            Uncensored
+                          </span>
+                        )}
                         {m.provider === "LM Studio" && (
                           <span className="pill ssd-stream" style={{ marginLeft: 8 }}>
                             LM Studio
@@ -397,33 +452,62 @@ export function ModelsView({
           </table>
         </div>
 
-        {/* Custom Hugging Face Repo Downloader */}
-        <div className="panel">
+        {/* Live Hugging Face GGUF Search & Quant Explorer */}
+        <div className="panel featured">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title">Скачать любой .gguf с Hugging Face</h2>
-              <div className="panel-sub">
-                Вставь имя репозитория (например <span className="mono">unsloth/Qwen3-30B-A3B-GGUF</span> или <span className="mono">bartowski/...</span>), выбери квант и скачай прямо в папку <span className="mono">models/</span>.
-              </div>
+              <h2 className="panel-title" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <Globe size={16} color="var(--tier-vram)" />
+                {tr(lang, "hfSearchTitle")}
+              </h2>
+              <div className="panel-sub">{tr(lang, "hfSearchSub")}</div>
             </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+            {[
+              { label: lang === "en" ? "Uncensored" : "Без цензуры", q: "uncensored" },
+              { label: "Abliterated", q: "abliterated" },
+              { label: "Dolphin", q: "dolphin" },
+              { label: "Qwen3", q: "qwen3" },
+              { label: "DeepSeek", q: "deepseek" },
+              { label: "Coder", q: "coder" },
+              { label: "Llama 3", q: "llama-3" },
+              { label: "Mistral", q: "mistral" }
+            ].map((chip) => (
+              <button
+                key={chip.q}
+                type="button"
+                className="btn sm"
+                onClick={() => void handleSearchHf(chip.q)}
+              >
+                {(chip.q === "uncensored" || chip.q === "abliterated" || chip.q === "dolphin") && (
+                  <Flame size={11} color="#fda4af" />
+                )}
+                {chip.label}
+              </button>
+            ))}
           </div>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <input
-              className="input mono"
+              className="input"
               style={{ flex: 1, minWidth: 260 }}
-              value={hfRepoInput}
-              onChange={(e) => setHfRepoInput(e.target.value)}
-              placeholder="unsloth/Qwen3-4B-GGUF"
+              value={hfQuery}
+              onChange={(e) => setHfQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleSearchHf();
+              }}
+              placeholder={tr(lang, "hfSearchPlaceholder")}
             />
             <button
               type="button"
               className="btn primary"
-              disabled={hfLoading}
-              onClick={() => void handleBrowseHf()}
+              disabled={hfSearching || hfLoading}
+              onClick={() => void handleSearchHf()}
             >
               <Search size={14} />
-              {hfLoading ? "Ищу файлы..." : "Показать .gguf файлы"}
+              {hfSearching ? "..." : tr(lang, "hfSearchBtn")}
             </button>
           </div>
 
@@ -433,13 +517,82 @@ export function ModelsView({
             </div>
           )}
 
-          {hfFiles.length > 0 && (
-            <div style={{ marginTop: 12, maxHeight: 240, overflowY: "auto" }}>
+          {hfSearchItems.length > 0 && (
+            <div style={{ marginTop: 12, maxHeight: 300, overflowY: "auto" }}>
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Файл в репозитории</th>
-                    <th>Размер</th>
+                    <th>{lang === "en" ? "Hugging Face Repository" : "Репозиторий Hugging Face"}</th>
+                    <th>{lang === "en" ? "Downloads" : "Скачивания"}</th>
+                    <th>{lang === "en" ? "Likes" : "Лайки"}</th>
+                    <th style={{ textAlign: "right" }}>{lang === "en" ? "Quants" : "Кванты"}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hfSearchItems.map((item) => (
+                    <tr key={item.id}>
+                      <td>
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {item.id}
+                        </span>
+                        {item.uncensored && (
+                          <span className="pill uncensored" style={{ marginLeft: 8 }}>
+                            Uncensored
+                          </span>
+                        )}
+                      </td>
+                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                        {fmtCount(item.downloads)}
+                      </td>
+                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                        <Heart size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
+                        {fmtCount(item.likes)}
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <button
+                          type="button"
+                          className={`btn sm ${hfSelectedRepo === item.id ? "accent" : "primary"}`}
+                          disabled={hfLoading && hfSelectedRepo === item.id}
+                          onClick={() => void handleInspectHfRepo(item.id)}
+                        >
+                          <Download size={12} />
+                          {hfLoading && hfSelectedRepo === item.id
+                            ? "..."
+                            : lang === "en"
+                              ? "Pick .gguf"
+                              : "Выбрать .gguf"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {hfFiles.length > 0 && (
+            <div
+              style={{
+                marginTop: 14,
+                padding: 12,
+                borderRadius: 10,
+                background: "rgba(0,0,0,0.28)",
+                border: "1px solid var(--border-strong)",
+                maxHeight: 280,
+                overflowY: "auto"
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 8 }}>
+                {lang === "en" ? "Available .gguf quants in" : "Доступные .gguf файлы в"}{" "}
+                <span className="mono" style={{ color: "var(--tier-vram)" }}>
+                  {hfSelectedRepo}
+                </span>
+              </div>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>{lang === "en" ? "File" : "Файл"}</th>
+                    <th>{lang === "en" ? "Size" : "Размер"}</th>
                     <th />
                   </tr>
                 </thead>
@@ -460,7 +613,7 @@ export function ModelsView({
                             })
                           }
                         >
-                          <Download size={12} /> Скачать
+                          <Download size={12} /> {tr(lang, "download")}
                         </button>
                       </td>
                     </tr>

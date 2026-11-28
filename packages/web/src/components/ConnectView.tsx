@@ -29,6 +29,8 @@ interface Props {
   rpcWorker: RpcWorkerStatus;
   onEngineUpdated: (engine: EngineRuntimeState) => void;
   onNetworkUpdated: (cfg: NetworkShareConfig) => void;
+  onSelectPeerModel: (modelId: string) => void;
+  onRefreshPeerModels: () => void;
   onClusterUpdated: (nodes: ClusterNode[], worker?: RpcWorkerStatus) => void;
 }
 
@@ -48,6 +50,8 @@ export function ConnectView({
   rpcWorker,
   onEngineUpdated,
   onNetworkUpdated,
+  onSelectPeerModel,
+  onRefreshPeerModels,
   onClusterUpdated
 }: Props) {
   const en = lang === "en";
@@ -360,6 +364,92 @@ export function ConnectView({
           {peerErr && (
             <div className="alert-item err" style={{ marginTop: 8 }}>
               {peerErr}
+            </div>
+          )}
+
+          {engine.mode === "remote-peer" && (
+            <div
+              style={{
+                marginTop: 14,
+                padding: "12px 14px",
+                borderRadius: 11,
+                background: "rgba(167, 139, 250, 0.06)",
+                border: "1px solid rgba(167, 139, 250, 0.25)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div>
+                  <strong style={{ fontSize: 13 }}>{tr(lang, "friendModelsTitle")}</strong>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{tr(lang, "friendModelsSub")}</div>
+                </div>
+                <button type="button" className="btn sm" onClick={onRefreshPeerModels}>
+                  <RefreshCw size={12} /> {tr(lang, "refresh")}
+                </button>
+              </div>
+              {engine.remoteModels && engine.remoteModels.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {engine.remoteModels.map((rm) => {
+                    const isCurrent = rm.id === engine.activeModelId;
+                    return (
+                      <div
+                        key={rm.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: isCurrent ? "rgba(52, 211, 153, 0.08)" : "rgba(255,255,255,0.03)",
+                          border: isCurrent
+                            ? "1px solid rgba(52, 211, 153, 0.35)"
+                            : "1px solid var(--border)"
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                            {rm.name}
+                            {rm.provider === "LM Studio" && (
+                              <span className="pill ssd-stream" style={{ marginLeft: 8 }}>
+                                LM Studio
+                              </span>
+                            )}
+                          </div>
+                          <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
+                            {rm.fileSizeGb} GB · {rm.quant} {rm.isMoE ? "· MoE" : ""} {rm.supportsThinking ? "· Thinking" : ""}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className={`btn sm ${isCurrent ? "" : "primary"}`}
+                          disabled={engine.status === "starting"}
+                          onClick={() => onSelectPeerModel(rm.id)}
+                        >
+                          <Play size={12} />
+                          {isCurrent
+                            ? engine.status === "starting"
+                              ? tr(lang, "friendSwitching")
+                              : en
+                                ? "Active"
+                                : "Активна"
+                            : en
+                              ? "Load on friend PC"
+                              : "Выбрать"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: "var(--ink-subtle)" }}>
+                  {en
+                    ? "Ask your friend to update to SiMplE v0.4.0+ to list & switch all their downloaded models remotely."
+                    : "Попроси друга обновиться до SiMplE v0.4.0+, чтобы видеть и переключать все его модели прямо отсюда."}
+                </div>
+              )}
             </div>
           )}
         </div>

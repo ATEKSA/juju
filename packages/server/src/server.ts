@@ -10,8 +10,11 @@ import {
   parseGgufHeader,
   planModelTiers,
   type DownloadTaskState,
+  type MessageTokenStats,
   type ModelSpec,
+  type PendingToolApproval,
   type PlanOptions,
+  type RemotePeerModel,
   type SavedChatSession,
   type TelemetrySnapshot
 } from "@simple/shared";
@@ -32,9 +35,19 @@ import {
   AGENT_TOOLS_OPENAI,
   buildAgentSystemPrompt,
   extractFallbackActions,
+  extractFallbackToolCalls,
   splitToolCalls,
   type ReadOnlyToolCall
 } from "./workspace/agentTools.js";
+import { ThinkStreamParser, estimateTokensFromText } from "./workspace/thinkParser.js";
+import {
+  getPcSystemInfo,
+  listPcDirectory,
+  listPcProcesses,
+  readPcFile,
+  resolvePcPath,
+  searchPcFiles
+} from "./workspace/pcTools.js";
 import {
   anthropicToOpenAI,
   formatAnthropicSse,
@@ -53,6 +66,7 @@ export interface SimpleServerOptions {
 const REMOTE_ALLOWED_PATHS = new Set([
   "/health",
   "/api/peer/info",
+  "/api/peer/select-model",
   "/v1/models",
   "/v1/chat/completions",
   "/v1/messages"
@@ -370,24 +384,82 @@ export class SimpleServer {
     return JSON.parse(buf.toString("utf-8")) as T;
   }
 
+  private getHostShareableModels(): RemotePeerModel[] {
+    const engine = this.runner.getState();
+    const seen = new Set<string>();
+    const out: RemotePeerModel[] = [];
+    for (const m of this.getAllModels()) {
+      if (!m.localPath) continue;
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      out.push({
+        id: m.id,
+        name: m.name,
+        provider: m.provider,
+        quant: m.quant,
+        fileSizeGb: m.fileSizeGb,
+        isMoE: m.isMoE,
+        active: m.id === engine.activeModelId && (engine.status === "running" || engine.status === "starting"),
+        supportsThinking: m.supportsThinking
+      });
+    }
+    return out;
+  }
+
   private async executeReadOnlyTool(call: ReadOnlyToolCall): Promise<{
     output: string;
     summary: string;
     youtubeEmbedUrl?: string;
   }> {
+    const wsRoot = this.workspace.getRoot();
     if (call.name === "list_files") {
-      const tree = await this.workspace.listTree(3);
+      const target = String(call.args.path ?? call.args.subdir ?? "").trim();
+      if (!target || target === "." || target === "./") {
+        const tree = await this.workspace.listTree(3);
+        return {
+          summary: `Файлы воркспейса (${tree.length})`,
+          output: `WORKSPACE: ${wsRoot}\n${JSON.stringify(tree, null, 2).slice(0, 5500)}`
+        };
+      }
+      const abs = resolvePcPath(target, wsRoot);
+      const listing = await listPcDirectory(abs, 100);
       return {
-        summary: `Файлы воркспейса (${tree.length})`,
-        output: JSON.stringify(tree, null, 2).slice(0, 5000)
+        summary: `Папка ${target}`,
+        output: listing.slice(0, 6000)
       };
     }
     if (call.name === "read_file") {
       const p = String(call.args.path ?? "");
-      const file = await this.workspace.readFile(p);
+      const abs = resolvePcPath(p, wsRoot);
+      const file = await readPcFile(abs);
       return {
-        summary: `Прочитан файл ${file.path} (${file.size} байт)`,
-        output: `FILE: ${file.path}\n---\n${file.content.slice(0, 7500)}`
+        summary: `Прочитан файл ${path.basename(file.path)} (${file.size} байт)`,
+        output: `FILE: ${file.path}\n---\n${file.content.slice(0, 8000)}`
+      };
+    }
+    if (call.name === "search_files") {
+      const q = String(call.args.query ?? "");
+      const base = String(call.args.path ?? "").trim();
+      const abs = base ? resolvePcPath(base, wsRoot) : wsRoot;
+      const out = await searchPcFiles(abs, q, 35);
+      return {
+        summary: `Поиск «${q}»`,
+        output: out.slice(0, 6500)
+      };
+    }
+    if (call.name === "system_info") {
+      const out = await getPcSystemInfo(wsRoot);
+      return {
+        summary: "Характеристики ПК",
+        output: out
+      };
+    }
+    if (call.name === "list_processes") {
+      const filter = typeof call.args.filter === "string" ? call.args.filter : undefined;
+      const out = await listPcProcesses(filter);
+      return {
+        summary: filter ? `Процессы (${filter})` : "Запущенные процессы ПК",
+        output: out.slice(0, 6000)
       };
     }
     if (call.name === "youtube_search") {
@@ -467,7 +539,7 @@ export class SimpleServer {
       return;
     }
 
-    // ---- Remote Peer Info Handshake (for Friend PC Remote GPU pairing) ----
+    // ---- Remote Peer Info & Model Switch (for Friend PC Remote GPU pairing) ----
     if (method === "GET" && pathname === "/api/peer/info") {
       const engine = this.runner.getState();
       const hw = this.hardware.getActiveProfile();
@@ -478,7 +550,34 @@ export class SimpleServer {
         ramGb: hw.ramGb,
         engineStatus: engine.status,
         activeModelId: engine.activeModelId ?? this.activeModelId,
-        activeModelName: engine.activeModelName ?? this.findModel().name
+        activeModelName: engine.activeModelName ?? this.findModel().name,
+        models: this.getHostShareableModels()
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/peer/select-model") {
+      const body = await this.readJson<{ modelId?: string }>(req);
+      const targetId = String(body.modelId ?? "").trim();
+      if (!targetId) {
+        this.sendJson(res, 400, { error: "Укажите modelId для переключения модели." });
+        return;
+      }
+      // Strictly allow ONLY already-downloaded local models on Host PC (never arbitrary paths!)
+      const downloaded = this.getAllModels().find((m) => m.id === targetId && Boolean(m.localPath));
+      if (!downloaded) {
+        this.sendJson(res, 404, { error: `Скачанная модель '${targetId}' не найдена на хосте.` });
+        return;
+      }
+      this.activeModelId = downloaded.id;
+      const plan = this.getCurrentPlan(downloaded.id);
+      const nextEngine = await this.runner.startWithPlan(plan);
+      this.sendJson(res, 200, {
+        engineStatus: nextEngine.status,
+        activeModelId: downloaded.id,
+        activeModelName: downloaded.name,
+        lastError: nextEngine.lastError,
+        models: this.getHostShareableModels()
       });
       return;
     }
@@ -682,9 +781,10 @@ export class SimpleServer {
         hostName: string;
         gpuName: string;
         vramGb: number;
-        engineStatus: string;
+        engineStatus: "stopped" | "starting" | "running" | "error";
         activeModelId: string;
         activeModelName: string;
+        models?: RemotePeerModel[];
       };
 
       const engine = await this.runner.connectRemotePeer({
@@ -692,9 +792,126 @@ export class SimpleServer {
         token,
         peerName: `${peerInfo.hostName} (${peerInfo.gpuName})`,
         modelId: body.modelId || peerInfo.activeModelId || "remote-model",
-        modelName: peerInfo.activeModelName || "Remote Model"
+        modelName: peerInfo.activeModelName || "Remote Model",
+        remoteModels: peerInfo.models ?? [],
+        remoteEngineStatus: peerInfo.engineStatus
       });
       this.sendJson(res, 200, { engine, peerInfo });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/network/peer/models") {
+      const current = this.runner.getState();
+      if (current.mode !== "remote-peer" || !current.upstreamUrl) {
+        this.sendJson(res, 400, { error: "Сейчас нет активного подключения к ПК друга." });
+        return;
+      }
+      const probe = await this.fetchFn(`${current.upstreamUrl}/api/peer/info`, {
+        headers: this.buildUpstreamHeaders(),
+        signal: AbortSignal.timeout(12000)
+      });
+      if (!probe.ok) {
+        this.sendJson(res, probe.status, { error: `ПК друга ответил ошибкой (${probe.status})` });
+        return;
+      }
+      const info = (await probe.json()) as {
+        engineStatus: "stopped" | "starting" | "running" | "error";
+        activeModelId: string;
+        activeModelName: string;
+        models?: RemotePeerModel[];
+      };
+      const engine = this.runner.updateRemotePeerState({
+        activeModelId: info.activeModelId,
+        activeModelName: info.activeModelName,
+        remoteModels: info.models ?? [],
+        remoteEngineStatus: info.engineStatus,
+        status: info.engineStatus === "starting" ? "starting" : info.engineStatus === "error" ? "error" : "running"
+      });
+      this.sendJson(res, 200, { engine, models: info.models ?? [] });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/network/peer/select-model") {
+      const current = this.runner.getState();
+      if (current.mode !== "remote-peer" || !current.upstreamUrl) {
+        this.sendJson(res, 400, { error: "Сейчас нет активного подключения к ПК друга." });
+        return;
+      }
+      const body = await this.readJson<{ modelId?: string }>(req);
+      if (!body.modelId) {
+        this.sendJson(res, 400, { error: "Укажите modelId." });
+        return;
+      }
+      const upstreamUrl = current.upstreamUrl;
+      const upstreamHeaders = this.buildUpstreamHeaders();
+      const resSwitch = await this.fetchFn(`${upstreamUrl}/api/peer/select-model`, {
+        method: "POST",
+        headers: upstreamHeaders,
+        body: JSON.stringify({ modelId: body.modelId }),
+        signal: AbortSignal.timeout(20000)
+      });
+      if (!resSwitch.ok) {
+        const txt = await resSwitch.text().catch(() => "");
+        this.sendJson(res, resSwitch.status, {
+          error: `Не удалось переключить модель на ПК друга (${resSwitch.status}): ${txt.slice(0, 200)}`
+        });
+        return;
+      }
+      const switched = (await resSwitch.json()) as {
+        engineStatus: "stopped" | "starting" | "running" | "error";
+        activeModelId: string;
+        activeModelName: string;
+        lastError?: string | null;
+        models?: RemotePeerModel[];
+      };
+      const engine = this.runner.updateRemotePeerState({
+        activeModelId: switched.activeModelId,
+        activeModelName: switched.activeModelName,
+        remoteModels: switched.models ?? current.remoteModels,
+        remoteEngineStatus: switched.engineStatus,
+        status: switched.engineStatus === "running" ? "running" : switched.engineStatus === "error" ? "error" : "starting",
+        lastError: switched.lastError ?? null
+      });
+      this.runner.log("info", `Переключаю модель на ПК друга: ${switched.activeModelName}...`);
+
+      // Poll friend PC until model finishes loading weights into VRAM
+      if (switched.engineStatus === "starting") {
+        void (async () => {
+          for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 1200));
+            const st = this.runner.getState();
+            if (st.mode !== "remote-peer" || st.upstreamUrl !== upstreamUrl) return;
+            try {
+              const p = await this.fetchFn(`${upstreamUrl}/api/peer/info`, {
+                headers: upstreamHeaders,
+                signal: AbortSignal.timeout(8000)
+              });
+              if (!p.ok) continue;
+              const info = (await p.json()) as {
+                engineStatus: "stopped" | "starting" | "running" | "error";
+                activeModelId: string;
+                activeModelName: string;
+                models?: RemotePeerModel[];
+              };
+              this.runner.updateRemotePeerState({
+                activeModelId: info.activeModelId,
+                activeModelName: info.activeModelName,
+                remoteModels: info.models ?? st.remoteModels,
+                remoteEngineStatus: info.engineStatus,
+                status: info.engineStatus === "running" ? "running" : info.engineStatus === "error" ? "error" : "starting"
+              });
+              if (info.engineStatus === "running" || info.engineStatus === "error") {
+                this.runner.log("info", `Модель на ПК друга готова: ${info.activeModelName}`);
+                return;
+              }
+            } catch {
+              // retry
+            }
+          }
+        })();
+      }
+
+      this.sendJson(res, 200, { engine, models: switched.models ?? [] });
       return;
     }
 
@@ -750,7 +967,15 @@ export class SimpleServer {
       return;
     }
 
-    // ---- Hugging Face Browser & Model Downloads ----
+    // ---- Hugging Face Live Search & Model Downloads ----
+    if (method === "GET" && pathname === "/api/hf/search") {
+      const q = parsedUrl.searchParams.get("q") ?? "";
+      const limit = Number(parsedUrl.searchParams.get("limit") ?? 24);
+      const items = await this.downloader.searchHfGgufModels(q, Number.isFinite(limit) ? limit : 24);
+      this.sendJson(res, 200, { query: q, items });
+      return;
+    }
+
     if (method === "GET" && pathname === "/api/hf/files") {
       const repo = parsedUrl.searchParams.get("repo") ?? "";
       if (!repo) {
@@ -998,7 +1223,7 @@ export class SimpleServer {
 
     if (method === "POST" && pathname === "/api/workspace/approvals") {
       const body = await this.readJson<{
-        toolName: "write_file" | "run_command" | "delete_file" | "open_browser";
+        toolName: PendingToolApproval["toolName"];
         summary: string;
         args: Record<string, unknown>;
       }>(req);
@@ -1054,6 +1279,7 @@ export class SimpleServer {
       // Remote clients must NEVER trigger host-side agent tools!
       if (!this.isLoopback(req)) {
         body.agent_mode = false;
+        body.auto_pc_agent = false;
       }
       await this.handleOpenAIChat(body, res);
       return;
@@ -1096,6 +1322,7 @@ export class SimpleServer {
 
     const stream = Boolean(body.stream);
     const agentMode = Boolean(body.agent_mode);
+    const autoPcAgent = agentMode && Boolean(body.auto_pc_agent);
     const fastMode = Boolean(body.fast_mode);
     const lang = body.ui_lang === "en" ? "en" : "ru";
     const started = Date.now();
@@ -1110,6 +1337,7 @@ export class SimpleServer {
 
       const baseBody: Record<string, unknown> = { ...body };
       delete baseBody.agent_mode;
+      delete baseBody.auto_pc_agent;
       delete baseBody.fast_mode;
       delete baseBody.ui_lang;
 
@@ -1124,7 +1352,7 @@ export class SimpleServer {
       let conversation = incomingMessages;
       if (agentMode) {
         const tree = await this.workspace.listTree(3);
-        const sysPrompt = buildAgentSystemPrompt(tree, this.workspace.getRoot(), lang);
+        const sysPrompt = buildAgentSystemPrompt(tree, this.workspace.getRoot(), lang, autoPcAgent);
         const hasSystem = incomingMessages.some((m) => m.role === "system");
         conversation = hasSystem
           ? incomingMessages
@@ -1137,20 +1365,65 @@ export class SimpleServer {
 
       const upstreamHeaders = this.buildUpstreamHeaders();
 
-      // Multi-step local agent loop: executes read-only tools (list_files, read_file, youtube_search,
-      // youtube_watch, web_fetch) on THIS PC even when the AI model itself runs on a friend's Remote GPU!
+      // Multi-step local PC agent loop (up to 10 autonomous steps) + live <think> parser + live token stats!
+      // Runs ALL PC tools locally on THIS PC even when the LLM runs on a friend's Remote GPU!
       if (stream) {
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache",
+          "Cache-Control": "no-cache, no-transform",
           "Access-Control-Allow-Origin": "*"
         });
 
-        let tokenChunks = 0;
-        const maxAgentTurns = agentMode ? 3 : 1;
+        let thinkingTokens = 0;
+        let answerTokens = 0;
+        let reportedPromptTokens: number | undefined;
+        let reportedCompletionTokens: number | undefined;
+        let reportedTokPerSec: number | undefined;
+        let lastStatsEmit = 0;
+        let clientClosed = false;
+
+        res.on?.("close", () => {
+          clientClosed = true;
+        });
+
+        const buildStats = (done = false): MessageTokenStats => {
+          const elapsedSec = Math.max(0.1, (Date.now() - started) / 1000);
+          const estTotal = thinkingTokens + answerTokens;
+          const totalTokens =
+            reportedCompletionTokens && reportedCompletionTokens > estTotal
+              ? reportedCompletionTokens
+              : estTotal;
+          const tokPerSec =
+            done && reportedTokPerSec && reportedTokPerSec > 0
+              ? Math.round(reportedTokPerSec * 10) / 10
+              : Math.round((totalTokens / elapsedSec) * 10) / 10;
+          return {
+            totalTokens,
+            thinkingTokens,
+            answerTokens: Math.max(answerTokens, totalTokens - thinkingTokens),
+            ...(reportedPromptTokens ? { promptTokens: reportedPromptTokens } : {}),
+            tokPerSec,
+            elapsedSec: Math.round(elapsedSec * 10) / 10,
+            done
+          };
+        };
+
+        const emitSse = (payload: Record<string, unknown>) => {
+          if (clientClosed) return;
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        const maxAgentTurns = agentMode ? 10 : 1;
 
         for (let turn = 0; turn < maxAgentTurns; turn++) {
-          const turnBody = { ...baseBody, messages: conversation, stream: true };
+          if (clientClosed) break;
+
+          const turnBody = {
+            ...baseBody,
+            messages: conversation,
+            stream: true,
+            stream_options: { include_usage: true }
+          };
           const upstreamRes = await this.fetchFn(`${engine.upstreamUrl}/v1/chat/completions`, {
             method: "POST",
             headers: upstreamHeaders,
@@ -1159,7 +1432,7 @@ export class SimpleServer {
 
           if (!upstreamRes.ok || !upstreamRes.body) {
             const errText = await upstreamRes.text().catch(() => "");
-            const errChunk = {
+            emitSse({
               id: `err_${crypto.randomBytes(4).toString("hex")}`,
               object: "chat.completion.chunk",
               created: Math.floor(Date.now() / 1000),
@@ -1167,22 +1440,26 @@ export class SimpleServer {
               choices: [
                 {
                   index: 0,
-                  delta: { content: `\n\n**Ошибка бэкенда (${upstreamRes.status}):** ${errText.slice(0, 300)}` },
+                  delta: { content: `\n\n**Ошибка бэкенда (${upstreamRes.status}):** ${errText.slice(0, 350)}` },
                   finish_reason: "stop"
                 }
               ]
-            };
-            res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
+            });
             break;
           }
 
-          let fullText = "";
+          let fullVisibleText = "";
+          const thinkParser = new ThinkStreamParser();
           const toolCallAcc = new Map<number, { id: string; name: string; arguments: string }>();
           const decoder = new TextDecoder("utf-8");
           let sseBuf = "";
 
           const reader = upstreamRes.body.getReader();
           while (true) {
+            if (clientClosed) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
             const { done, value } = await reader.read();
             if (done) break;
             sseBuf += decoder.decode(value, { stream: true });
@@ -1192,64 +1469,193 @@ export class SimpleServer {
             for (const rawLine of lines) {
               const trimmed = rawLine.trim();
               if (!trimmed || trimmed === "data: [DONE]") continue;
-              if (trimmed.startsWith("data:")) {
-                tokenChunks += 1;
-                const jsonStr = trimmed.slice(5).trim();
-                try {
-                  const parsed = JSON.parse(jsonStr) as {
-                    choices?: Array<{
-                      delta?: {
-                        content?: string;
-                        tool_calls?: Array<{
-                          index?: number;
-                          id?: string;
-                          function?: { name?: string; arguments?: string };
-                        }>;
-                      };
-                    }>;
-                  };
-                  const delta = parsed.choices?.[0]?.delta;
-                  if (typeof delta?.content === "string") fullText += delta.content;
-                  if (Array.isArray(delta?.tool_calls)) {
-                    for (const tc of delta.tool_calls) {
-                      const idx = tc.index ?? 0;
-                      const prev = toolCallAcc.get(idx) ?? {
-                        id: tc.id || `call_${crypto.randomBytes(4).toString("hex")}`,
-                        name: "",
-                        arguments: ""
-                      };
-                      if (tc.id) prev.id = tc.id;
-                      if (tc.function?.name) prev.name += tc.function.name;
-                      if (tc.function?.arguments) prev.arguments += tc.function.arguments;
-                      toolCallAcc.set(idx, prev);
-                    }
-                  }
-                } catch {
-                  // pass through
+              if (!trimmed.startsWith("data:")) continue;
+
+              const jsonStr = trimmed.slice(5).trim();
+              try {
+                const parsed = JSON.parse(jsonStr) as {
+                  id?: string;
+                  object?: string;
+                  created?: number;
+                  model?: string;
+                  usage?: { prompt_tokens?: number; completion_tokens?: number };
+                  timings?: { predicted_n?: number; predicted_per_second?: number; prompt_n?: number };
+                  simple_stats?: MessageTokenStats;
+                  choices?: Array<{
+                    index?: number;
+                    delta?: {
+                      content?: string;
+                      reasoning_content?: string;
+                      reasoning?: string;
+                      tool_calls?: Array<{
+                        index?: number;
+                        id?: string;
+                        function?: { name?: string; arguments?: string };
+                      }>;
+                    };
+                    finish_reason?: string | null;
+                  }>;
+                };
+
+                if (parsed.usage?.prompt_tokens) reportedPromptTokens = parsed.usage.prompt_tokens;
+                if (parsed.usage?.completion_tokens) reportedCompletionTokens = parsed.usage.completion_tokens;
+                if (parsed.timings?.prompt_n) reportedPromptTokens = parsed.timings.prompt_n;
+                if (parsed.timings?.predicted_n) reportedCompletionTokens = parsed.timings.predicted_n;
+                if (parsed.timings?.predicted_per_second) {
+                  reportedTokPerSec = parsed.timings.predicted_per_second;
                 }
+                if (parsed.simple_stats?.promptTokens) reportedPromptTokens = parsed.simple_stats.promptTokens;
+                if (parsed.simple_stats?.tokPerSec && parsed.simple_stats.done) {
+                  reportedTokPerSec = parsed.simple_stats.tokPerSec;
+                }
+
+                const choice = parsed.choices?.[0];
+                const delta = choice?.delta;
+
+                let outThinking = "";
+                let outContent = "";
+
+                if (typeof delta?.reasoning_content === "string" && delta.reasoning_content) {
+                  outThinking += delta.reasoning_content;
+                } else if (typeof delta?.reasoning === "string" && delta.reasoning) {
+                  outThinking += delta.reasoning;
+                }
+
+                if (typeof delta?.content === "string" && delta.content) {
+                  const split = thinkParser.push(delta.content);
+                  outThinking += split.thinking;
+                  outContent += split.content;
+                }
+
+                if (outThinking) thinkingTokens += estimateTokensFromText(outThinking);
+                if (outContent) {
+                  fullVisibleText += outContent;
+                  answerTokens += estimateTokensFromText(outContent);
+                }
+
+                if (Array.isArray(delta?.tool_calls)) {
+                  for (const tc of delta.tool_calls) {
+                    const idx = tc.index ?? 0;
+                    const prev = toolCallAcc.get(idx) ?? {
+                      id: tc.id || `call_${crypto.randomBytes(4).toString("hex")}`,
+                      name: "",
+                      arguments: ""
+                    };
+                    if (tc.id) prev.id = tc.id;
+                    if (tc.function?.name) prev.name += tc.function.name;
+                    if (tc.function?.arguments) prev.arguments += tc.function.arguments;
+                    toolCallAcc.set(idx, prev);
+                    answerTokens += 1;
+                  }
+                }
+
+                const now = Date.now();
+                const shouldAttachStats = now - lastStatsEmit >= 160;
+                if (shouldAttachStats) lastStatsEmit = now;
+
+                const outDelta: Record<string, unknown> = {};
+                if (outContent) outDelta.content = outContent;
+                if (outThinking) outDelta.reasoning_content = outThinking;
+                if (Array.isArray(delta?.tool_calls)) outDelta.tool_calls = delta.tool_calls;
+
+                if (
+                  Object.keys(outDelta).length > 0 ||
+                  choice?.finish_reason ||
+                  parsed.usage ||
+                  parsed.timings
+                ) {
+                  emitSse({
+                    id: parsed.id ?? `cmpl_${turn}`,
+                    object: "chat.completion.chunk",
+                    created: parsed.created ?? Math.floor(Date.now() / 1000),
+                    model: parsed.model ?? String(baseBody.model ?? "local"),
+                    choices: [
+                      {
+                        index: 0,
+                        delta: outDelta,
+                        finish_reason: choice?.finish_reason ?? null
+                      }
+                    ],
+                    ...(parsed.usage ? { usage: parsed.usage } : {}),
+                    ...(parsed.timings ? { timings: parsed.timings } : {}),
+                    ...(shouldAttachStats ? { simple_stats: buildStats(false) } : {})
+                  });
+                }
+              } catch {
+                // pass through unparseable chunk safely
+                if (!clientClosed) res.write(`${rawLine}\n\n`);
               }
-              res.write(`${rawLine}\n\n`);
             }
           }
 
-          if (!agentMode) break;
+          // Flush any remaining buffered characters from ThinkStreamParser
+          const tail = thinkParser.flush();
+          if (tail.thinking || tail.content) {
+            if (tail.thinking) thinkingTokens += estimateTokensFromText(tail.thinking);
+            if (tail.content) {
+              fullVisibleText += tail.content;
+              answerTokens += estimateTokensFromText(tail.content);
+            }
+            emitSse({
+              id: `tail_${turn}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: String(baseBody.model ?? "local"),
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    ...(tail.content ? { content: tail.content } : {}),
+                    ...(tail.thinking ? { reasoning_content: tail.thinking } : {})
+                  },
+                  finish_reason: null
+                }
+              ],
+              simple_stats: buildStats(false)
+            });
+          }
 
-          const { readOnly, mutating } = splitToolCalls(Array.from(toolCallAcc.values()));
+          if (!agentMode || clientClosed) break;
 
-          // Execute safe read-only tools locally and continue loop so the remote/local AI sees the real result!
-          if (readOnly.length > 0 && turn < maxAgentTurns - 1) {
-            const assistantToolMsg = {
-              role: "assistant",
-              content: fullText || null,
-              tool_calls: readOnly.map((tc) => ({
+          const nativeCalls = splitToolCalls(Array.from(toolCallAcc.values()));
+          const fallbackCalls =
+            nativeCalls.readOnly.length === 0 && nativeCalls.mutating.length === 0
+              ? extractFallbackToolCalls(fullVisibleText, userPrompt)
+              : { readOnly: [], mutating: [] };
+
+          const readOnly = nativeCalls.readOnly.length > 0 ? nativeCalls.readOnly : fallbackCalls.readOnly;
+          const mutating = nativeCalls.mutating.length > 0 ? nativeCalls.mutating : fallbackCalls.mutating;
+
+          // Build the list of tools to execute immediately inside this loop
+          const canContinue = turn < maxAgentTurns - 1;
+          const immediateReadOnly = readOnly;
+          const immediateMutating = autoPcAgent ? mutating : [];
+          const pendingApprovals = autoPcAgent ? [] : mutating;
+
+          if ((immediateReadOnly.length > 0 || immediateMutating.length > 0) && canContinue) {
+            const executedCallsForMsg = [
+              ...immediateReadOnly.map((tc) => ({
                 id: tc.id,
                 type: "function",
                 function: { name: tc.name, arguments: JSON.stringify(tc.args) }
+              })),
+              ...immediateMutating.map((act, i) => ({
+                id: act.id || `act_${turn}_${i}`,
+                type: "function",
+                function: { name: act.toolName, arguments: JSON.stringify(act.args) }
               }))
-            };
-            conversation = [...conversation, assistantToolMsg];
+            ];
 
-            for (const call of readOnly) {
+            conversation = [
+              ...conversation,
+              {
+                role: "assistant",
+                content: fullVisibleText || null,
+                tool_calls: executedCallsForMsg
+              }
+            ];
+
+            for (const call of immediateReadOnly) {
               try {
                 const resTool = await this.executeReadOnlyTool(call);
                 conversation.push({
@@ -1257,13 +1663,17 @@ export class SimpleServer {
                   tool_call_id: call.id,
                   content: resTool.output
                 });
-                res.write(
-                  `data: ${JSON.stringify({
-                    choices: [{ index: 0, delta: {}, finish_reason: null }],
-                    simple_tool_event: { tool: call.name, summary: resTool.summary, ok: true },
-                    simple_youtube_embed: resTool.youtubeEmbedUrl
-                  })}\n\n`
-                );
+                emitSse({
+                  choices: [{ index: 0, delta: {}, finish_reason: null }],
+                  simple_tool_event: {
+                    tool: call.name,
+                    summary: resTool.summary,
+                    ok: true,
+                    output: resTool.output.slice(0, 600)
+                  },
+                  simple_youtube_embed: resTool.youtubeEmbedUrl,
+                  simple_stats: buildStats(false)
+                });
               } catch (toolErr) {
                 const msg = (toolErr as Error).message;
                 conversation.push({
@@ -1271,35 +1681,61 @@ export class SimpleServer {
                   tool_call_id: call.id,
                   content: `ERROR: ${msg}`
                 });
-                res.write(
-                  `data: ${JSON.stringify({
-                    choices: [{ index: 0, delta: {}, finish_reason: null }],
-                    simple_tool_event: { tool: call.name, summary: `Ошибка: ${msg}`, ok: false }
-                  })}\n\n`
-                );
+                emitSse({
+                  choices: [{ index: 0, delta: {}, finish_reason: null }],
+                  simple_tool_event: { tool: call.name, summary: `Ошибка: ${msg}`, ok: false, output: msg },
+                  simple_stats: buildStats(false)
+                });
               }
             }
-            continue;
+
+            for (let i = 0; i < immediateMutating.length; i++) {
+              const act = immediateMutating[i];
+              const callId = act.id || `act_${turn}_${i}`;
+              const resAct = await this.workspace.executeActionNow(act.toolName, act.args);
+              conversation.push({
+                role: "tool",
+                tool_call_id: callId,
+                content: resAct.ok ? resAct.output : `ERROR: ${resAct.output}`
+              });
+              emitSse({
+                choices: [{ index: 0, delta: {}, finish_reason: null }],
+                simple_tool_event: {
+                  tool: act.toolName,
+                  summary: act.summary,
+                  ok: resAct.ok,
+                  output: resAct.output.slice(0, 700)
+                },
+                simple_stats: buildStats(false)
+              });
+            }
+
+            // If we also had non-auto mutating approvals left over, emit them; otherwise continue loop!
+            if (pendingApprovals.length === 0) {
+              continue;
+            }
           }
 
-          const allMutating =
-            mutating.length > 0 ? mutating : extractFallbackActions(fullText, userPrompt);
-          for (const act of allMutating) {
+          for (const act of pendingApprovals) {
             const approval = this.workspace.createApproval(act.toolName, act.summary, act.args);
-            res.write(
-              `data: ${JSON.stringify({
-                choices: [{ index: 0, delta: {}, finish_reason: null }],
-                simple_approval: approval
-              })}\n\n`
-            );
+            emitSse({
+              choices: [{ index: 0, delta: {}, finish_reason: null }],
+              simple_approval: approval
+            });
           }
           break;
         }
 
-        res.write("data: [DONE]\n\n");
-        res.end();
-        const sec = Math.max(0.1, (Date.now() - started) / 1000);
-        this.runner.recordRequestEnd(tokenChunks / sec);
+        const finalStats = buildStats(true);
+        emitSse({
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          simple_stats: finalStats
+        });
+        if (!clientClosed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+        this.runner.recordRequestEnd(finalStats.tokPerSec);
         return;
       }
 

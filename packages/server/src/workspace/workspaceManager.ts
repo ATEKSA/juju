@@ -2,12 +2,18 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { exec } from "node:child_process";
-import { promisify } from "node:util";
 import type { PendingToolApproval, WorkspaceNode } from "@simple/shared";
 import { openUrlInSystemBrowser } from "./browserTools.js";
-
-const execAsync = promisify(exec);
+import {
+  deletePcPath,
+  editPcFile,
+  movePcPath,
+  openPcApp,
+  pcClipboard,
+  resolvePcPath,
+  runPcCommand,
+  writePcFile
+} from "./pcTools.js";
 
 const STARTER_HTML = `<!doctype html>
 <html lang="ru">
@@ -212,43 +218,75 @@ export class WorkspaceManager {
     return Array.from(this.approvals.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 30);
   }
 
+  async executeActionNow(
+    toolName: PendingToolApproval["toolName"],
+    args: Record<string, unknown>
+  ): Promise<{ ok: boolean; output: string }> {
+    try {
+      if (toolName === "write_file") {
+        const targetPath = String(args.path ?? "");
+        const content = String(args.content ?? "");
+        const abs = resolvePcPath(targetPath, this.workspaceRoot);
+        const res = await writePcFile(abs, content);
+        return { ok: true, output: `Записан файл ${res.path} (${res.size} байт)` };
+      }
+      if (toolName === "edit_file") {
+        const targetPath = String(args.path ?? "");
+        const abs = resolvePcPath(targetPath, this.workspaceRoot);
+        const res = await editPcFile(abs, String(args.target ?? ""), String(args.replacement ?? ""));
+        return { ok: true, output: `Файл обновлён: ${res.path} (замен: ${res.replacements})` };
+      }
+      if (toolName === "delete_file") {
+        const targetPath = String(args.path ?? "");
+        const abs = resolvePcPath(targetPath, this.workspaceRoot);
+        if (abs === this.workspaceRoot) throw new Error("Нельзя удалить корень воркспейса");
+        const msg = await deletePcPath(abs);
+        return { ok: true, output: msg };
+      }
+      if (toolName === "move_file") {
+        const fromAbs = resolvePcPath(String(args.from ?? ""), this.workspaceRoot);
+        const toAbs = resolvePcPath(String(args.to ?? ""), this.workspaceRoot);
+        const msg = await movePcPath(fromAbs, toAbs);
+        return { ok: true, output: msg };
+      }
+      if (toolName === "open_browser") {
+        const url = String(args.url ?? "").trim();
+        if (!url) throw new Error("Пустая ссылка");
+        return { ok: true, output: openUrlInSystemBrowser(url) };
+      }
+      if (toolName === "open_app") {
+        const target = String(args.target ?? "").trim();
+        const extraArgs = typeof args.args === "string" ? args.args : undefined;
+        return { ok: true, output: openPcApp(target, extraArgs) };
+      }
+      if (toolName === "clipboard") {
+        const action = args.action === "set" ? "set" : "get";
+        const text = typeof args.text === "string" ? args.text : undefined;
+        const out = await pcClipboard(action, text);
+        return { ok: true, output: out };
+      }
+      if (toolName === "run_command") {
+        const command = String(args.command ?? "").trim();
+        const cwd = typeof args.cwd === "string" && args.cwd.trim()
+          ? resolvePcPath(args.cwd, this.workspaceRoot)
+          : this.workspaceRoot;
+        const res = await runPcCommand(command, cwd, 30_000);
+        return { ok: res.ok, output: res.output };
+      }
+      return { ok: false, output: `Неизвестный инструмент: ${toolName}` };
+    } catch (err) {
+      return { ok: false, output: `Ошибка выполнения: ${(err as Error).message}` };
+    }
+  }
+
   async approveAction(id: string): Promise<PendingToolApproval> {
     const item = this.approvals.get(id);
     if (!item) throw new Error("Запрос подтверждения не найден");
     if (item.status !== "pending") return item;
 
-    try {
-      if (item.toolName === "write_file") {
-        const relPath = String(item.args.path ?? "");
-        const content = String(item.args.content ?? "");
-        const res = await this.writeFile(relPath, content);
-        item.status = "executed";
-        item.result = `Записан файл ${res.path} (${res.size} байт)`;
-      } else if (item.toolName === "delete_file") {
-        const relPath = String(item.args.path ?? "");
-        await this.deleteFile(relPath);
-        item.status = "executed";
-        item.result = `Удалён файл ${relPath}`;
-      } else if (item.toolName === "open_browser") {
-        const url = String(item.args.url ?? "").trim();
-        if (!url) throw new Error("Пустая ссылка");
-        item.status = "executed";
-        item.result = openUrlInSystemBrowser(url);
-      } else if (item.toolName === "run_command") {
-        const command = String(item.args.command ?? "").trim();
-        if (!command) throw new Error("Пустая команда");
-        const { stdout, stderr } = await execAsync(command, {
-          cwd: this.workspaceRoot,
-          timeout: 15000,
-          maxBuffer: 512 * 1024
-        });
-        item.status = "executed";
-        item.result = [stdout, stderr].filter(Boolean).join("\n").trim() || "(команда выполнена без вывода)";
-      }
-    } catch (err) {
-      item.status = "executed";
-      item.result = `Ошибка выполнения: ${(err as Error).message}`;
-    }
+    const res = await this.executeActionNow(item.toolName, item.args);
+    item.status = res.ok ? "executed" : "failed";
+    item.result = res.output;
     return item;
   }
 

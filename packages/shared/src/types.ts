@@ -61,6 +61,7 @@ export interface ModelSpec {
   ggufHint?: string;
   supportsVision: boolean;
   supportsThinking: boolean;
+  uncensored?: boolean;
   draftModelId?: string;
   notes: string;
   source: "catalog" | "local-gguf";
@@ -219,6 +220,27 @@ export interface DownloadTaskState {
   error?: string;
 }
 
+export interface RemotePeerModel {
+  id: string;
+  name: string;
+  provider: string;
+  quant: string;
+  fileSizeGb: number;
+  isMoE: boolean;
+  active: boolean;
+  supportsThinking: boolean;
+}
+
+export interface MessageTokenStats {
+  totalTokens: number;
+  thinkingTokens: number;
+  answerTokens: number;
+  promptTokens?: number;
+  tokPerSec: number;
+  elapsedSec: number;
+  done?: boolean;
+}
+
 export interface EngineRuntimeState {
   status: "stopped" | "starting" | "running" | "error";
   mode: "llama-server" | "upstream-proxy" | "remote-peer";
@@ -229,6 +251,8 @@ export interface EngineRuntimeState {
   activeModelPath: string | null;
   upstreamUrl: string | null;
   remotePeerName: string | null;
+  remoteModels?: RemotePeerModel[];
+  remoteEngineStatus?: "stopped" | "starting" | "running" | "error";
   pid: number | null;
   startedAt: number | null;
   lastError: string | null;
@@ -261,8 +285,10 @@ export interface SavedChatMessage {
   role: "user" | "assistant";
   content: string;
   thinking?: string;
+  stats?: MessageTokenStats;
   approvalId?: string;
-  toolLog?: Array<{ tool: string; summary: string; ok: boolean }>;
+  approvalIds?: string[];
+  toolLog?: Array<{ tool: string; summary: string; ok: boolean; output?: string }>;
   youtubeEmbedUrl?: string;
   createdAt: number;
 }
@@ -278,11 +304,19 @@ export interface SavedChatSession {
 
 export interface PendingToolApproval {
   id: string;
-  toolName: "write_file" | "run_command" | "delete_file" | "open_browser";
+  toolName:
+    | "write_file"
+    | "edit_file"
+    | "run_command"
+    | "delete_file"
+    | "move_file"
+    | "open_browser"
+    | "open_app"
+    | "clipboard";
   summary: string;
   args: Record<string, unknown>;
   createdAt: number;
-  status: "pending" | "approved" | "denied" | "executed";
+  status: "pending" | "approved" | "denied" | "executed" | "failed";
   result?: string;
 }
 
