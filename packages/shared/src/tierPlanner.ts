@@ -360,8 +360,10 @@ export function planModelTiers(
   // Chunked prefill batch sizing
   args.push("-b", String(options.batchSize), "-ub", String(options.ubatchSize));
 
-  if (!mmapEnabled) {
-    args.push("--no-mmap");
+  if (options.mmapPolicy === "off") {
+    args.push("--load-mode", "none");
+  } else if (options.mmapPolicy === "on") {
+    args.push("--load-mode", "mmap");
   }
 
   if (options.useSpeculative && options.draftModelPath) {

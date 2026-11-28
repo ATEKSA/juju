@@ -249,7 +249,7 @@ export function TierVisualizer({
                   <HardDrive size={14} color="var(--tier-ssd)" />
                   <strong>Уровень 3 · NVMe SSD (холодный / mmap)</strong>
                   <span style={{ color: "var(--ink-subtle)" }}>
-                    {ssd.mmapEnabled ? "--mmap активен" : "--no-mmap (веса закреплены в памяти)"}
+                    {ssd.mmapEnabled ? "--load-mode mmap" : "--load-mode auto (веса в VRAM/RAM)"}
                   </span>
                 </span>
                 <span className="mono">

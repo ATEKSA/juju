@@ -89,7 +89,7 @@ function printPlan(plan: TierPlan): void {
     `  RAM   ${printBar(ram.usedGb, ram.totalGb, c.yellow)}  ${ram.usedGb}/${ram.totalGb} ГБ (${ram.warmExpertLayers} тёплых MoE слоёв)`
   );
   console.log(
-    `  NVMe  ${printBar(ssd.modelDiskGb, Math.max(ssd.freeDiskGb, ssd.modelDiskGb), c.magenta)}  файл ${ssd.modelDiskGb} ГБ / свободно ${ssd.freeDiskGb} ГБ (${ssd.mmapEnabled ? "--mmap" : "--no-mmap"})`
+    `  NVMe  ${printBar(ssd.modelDiskGb, Math.max(ssd.freeDiskGb, ssd.modelDiskGb), c.magenta)}  файл ${ssd.modelDiskGb} ГБ / свободно ${ssd.freeDiskGb} ГБ (${ssd.mmapEnabled ? "--load-mode mmap" : "--load-mode auto"})`
   );
 
   if (plan.warnings.length > 0) {
