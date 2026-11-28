@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import type { PendingToolApproval, WorkspaceNode } from "@simple/shared";
+import { openUrlInSystemBrowser } from "./browserTools.js";
 
 const execAsync = promisify(exec);
 
@@ -228,6 +229,11 @@ export class WorkspaceManager {
         await this.deleteFile(relPath);
         item.status = "executed";
         item.result = `Удалён файл ${relPath}`;
+      } else if (item.toolName === "open_browser") {
+        const url = String(item.args.url ?? "").trim();
+        if (!url) throw new Error("Пустая ссылка");
+        item.status = "executed";
+        item.result = openUrlInSystemBrowser(url);
       } else if (item.toolName === "run_command") {
         const command = String(item.args.command ?? "").trim();
         if (!command) throw new Error("Пустая команда");

@@ -68,6 +68,7 @@ export interface PlanOptions {
   draftModelPath?: string;
   mmapPolicy: "auto" | "on" | "off";
   flashAttn: boolean;
+  turboMode: boolean;
   batchSize: number;
   ubatchSize: number;
   host: string;
@@ -208,13 +209,14 @@ export interface DownloadTaskState {
 
 export interface EngineRuntimeState {
   status: "stopped" | "starting" | "running" | "error";
-  mode: "llama-server" | "upstream-proxy";
+  mode: "llama-server" | "upstream-proxy" | "remote-peer";
   llamaBinaryPath: string | null;
   llamaFound: boolean;
   activeModelId: string | null;
   activeModelName: string | null;
   activeModelPath: string | null;
   upstreamUrl: string | null;
+  remotePeerName: string | null;
   pid: number | null;
   startedAt: number | null;
   lastError: string | null;
@@ -223,6 +225,43 @@ export interface EngineRuntimeState {
   totalRequests: number;
   lastTokPerSec: number;
   lastPrefillTokPerSec: number;
+}
+
+export interface NetworkShareConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+  addresses: Array<{ iface: string; ip: string; pairingCode: string }>;
+}
+
+export interface SavedChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  thinking?: string;
+  approvalId?: string;
+  toolLog?: Array<{ tool: string; summary: string; ok: boolean }>;
+  youtubeEmbedUrl?: string;
+  createdAt: number;
+}
+
+export interface SavedChatSession {
+  id: string;
+  title: string;
+  modelId: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: SavedChatMessage[];
+}
+
+export interface PendingToolApproval {
+  id: string;
+  toolName: "write_file" | "run_command" | "delete_file" | "open_browser";
+  summary: string;
+  args: Record<string, unknown>;
+  createdAt: number;
+  status: "pending" | "approved" | "denied" | "executed";
+  result?: string;
 }
 
 export interface TelemetrySnapshot {
@@ -248,14 +287,4 @@ export interface WorkspaceNode {
   kind: "file" | "dir";
   size?: number;
   children?: WorkspaceNode[];
-}
-
-export interface PendingToolApproval {
-  id: string;
-  toolName: "write_file" | "run_command" | "delete_file";
-  summary: string;
-  args: Record<string, unknown>;
-  createdAt: number;
-  status: "pending" | "approved" | "denied" | "executed";
-  result?: string;
 }

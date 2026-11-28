@@ -6,7 +6,8 @@ import {
   MessageSquareCode,
   Play,
   Plug,
-  Square
+  Square,
+  Wifi
 } from "lucide-react";
 import {
   DEFAULT_PLAN_OPTIONS,
@@ -15,10 +16,13 @@ import {
   type EngineRuntimeState,
   type HardwareProfile,
   type ModelSpec,
+  type NetworkShareConfig,
   type PlanOptions,
+  type SavedChatSession,
   type TelemetrySnapshot
 } from "@simple/shared";
 import { api, type AppStateResponse } from "./api";
+import { tr, type Lang } from "./i18n";
 import { StudioView } from "./components/StudioView";
 import { ModelsView } from "./components/ModelsView";
 import { TierVisualizer } from "./components/TierVisualizer";
@@ -29,6 +33,13 @@ import { DownloadTray } from "./components/DownloadTray";
 type ViewId = "studio" | "tierer" | "models" | "monitor" | "connect";
 
 export function App() {
+  const [lang, setLang] = useState<Lang>(() => {
+    try {
+      return localStorage.getItem("simple_lang") === "en" ? "en" : "ru";
+    } catch {
+      return "ru";
+    }
+  });
   const [view, setView] = useState<ViewId>("studio");
   const [bootErr, setBootErr] = useState<string | null>(null);
   const [state, setState] = useState<AppStateResponse | null>(null);
@@ -38,6 +49,15 @@ export function App() {
   const [logs, setLogs] = useState<Array<{ t: number; level: string; message: string }>>([]);
   const [downloads, setDownloads] = useState<DownloadTaskState[]>([]);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+
+  const switchLang = (next: Lang) => {
+    setLang(next);
+    try {
+      localStorage.setItem("simple_lang", next);
+    } catch {
+      // ignore
+    }
+  };
 
   const refreshState = async () => {
     const res = await api.getState();
@@ -160,7 +180,11 @@ export function App() {
     if (res.engine.status === "error" && res.engine.lastError) {
       setActionMsg(res.engine.lastError);
     } else {
-      setActionMsg(`Загружаю ${res.plan.model.name} в llama-server...`);
+      setActionMsg(
+        lang === "en"
+          ? `Loading ${res.plan.model.name} into llama-server...`
+          : `Загружаю ${res.plan.model.name} в llama-server...`
+      );
       setTimeout(() => setActionMsg(null), 4000);
     }
   };
@@ -170,7 +194,7 @@ export function App() {
       const res = await api.installRuntime(backend);
       setDownloads((prev) => [res.task, ...prev.filter((d) => d.id !== res.task.id)]);
     } catch (err) {
-      setActionMsg(`Ошибка установки llama.cpp: ${(err as Error).message}`);
+      setActionMsg(`Install error: ${(err as Error).message}`);
     }
   };
 
@@ -185,12 +209,8 @@ export function App() {
       const res = await api.downloadModel(params);
       setDownloads((prev) => [res.task, ...prev.filter((d) => d.id !== res.task.id)]);
     } catch (err) {
-      setActionMsg(`Ошибка скачивания модели: ${(err as Error).message}`);
+      setActionMsg(`Download error: ${(err as Error).message}`);
     }
-  };
-
-  const handleCancelDownload = async (id: string) => {
-    await api.cancelDownload(id);
   };
 
   const handleStopEngine = async () => {
@@ -202,12 +222,20 @@ export function App() {
     setState((prev) => (prev ? { ...prev, engine } : prev));
   };
 
+  const handleNetworkUpdated = (network: NetworkShareConfig) => {
+    setState((prev) => (prev ? { ...prev, network } : prev));
+  };
+
+  const handleChatsChanged = (chats: SavedChatSession[]) => {
+    setState((prev) => (prev ? { ...prev, chats } : prev));
+  };
+
   if (bootErr) {
     return (
       <div style={{ padding: 32, maxWidth: 560, margin: "0 auto" }}>
-        <h1 className="page-title">Не удалось подключиться к серверу SiMplE</h1>
+        <h1 className="page-title">Cannot connect to SiMplE server</h1>
         <p className="page-desc" style={{ marginTop: 8 }}>
-          {bootErr}. Запустите <span className="mono">SiMplE.exe</span> или{" "}
+          {bootErr}. Launch <span className="mono">SiMplE.exe</span> or{" "}
           <span className="mono">pnpm start</span>.
         </p>
       </div>
@@ -217,7 +245,7 @@ export function App() {
   if (!state || !currentPlan || !telemetry) {
     return (
       <div style={{ padding: 32, color: "var(--ink-muted)" }}>
-        Инициализация SiMplE Local MoE Studio...
+        Initializing SiMplE Local MoE Studio...
       </div>
     );
   }
@@ -251,28 +279,48 @@ export function App() {
             style={{ maxWidth: 320 }}
             value={activeModelId}
             onChange={(e) => handleModelChange(e.target.value)}
-            aria-label="Активная модель"
+            aria-label="Active model"
           >
             {state.models.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.provider === "LM Studio" ? "[LM Studio] " : m.localPath ? "[Скачано] " : ""}
+                {m.provider === "LM Studio" ? "[LM Studio] " : m.localPath ? "[Local] " : ""}
                 {m.name}
               </option>
             ))}
           </select>
 
           <span className={`pill ${currentPlan.fitVerdict}`}>{currentPlan.fitLabel}</span>
+          <span className="pill mono">~{currentPlan.performance.estDecodeTokPerSec} tok/s</span>
 
-          <span className="pill mono" title="Оценка скорости генерации на активном железе">
-            ~{currentPlan.performance.estDecodeTokPerSec} tok/s
-          </span>
+          {engine.mode === "remote-peer" && (
+            <span className="pill ssd-stream">
+              <Wifi size={12} /> {tr(lang, "remoteBadge")}
+            </span>
+          )}
         </div>
 
         <div className="rail-right">
+          <div className="lang-toggle" role="group" aria-label="Language">
+            <button
+              type="button"
+              className={lang === "ru" ? "active" : ""}
+              onClick={() => switchLang("ru")}
+            >
+              RU
+            </button>
+            <button
+              type="button"
+              className={lang === "en" ? "active" : ""}
+              onClick={() => switchLang("en")}
+            >
+              EN
+            </button>
+          </div>
+
           {engine.status === "running" || engine.status === "starting" ? (
             <button type="button" className="btn sm danger" onClick={() => void handleStopEngine()}>
               <Square size={12} />
-              Остановить
+              {tr(lang, "stopModel")}
             </button>
           ) : (
             <button
@@ -281,67 +329,62 @@ export function App() {
               onClick={() => void handleLaunchEngine()}
             >
               <Play size={12} />
-              Запустить модель
+              {tr(lang, "startModel")}
             </button>
           )}
         </div>
       </header>
 
       <div className="app-body">
-        <nav className="nav-rail" aria-label="Навигация">
+        <nav className="nav-rail" aria-label="Navigation">
           <button
             type="button"
             className={`nav-btn ${view === "studio" ? "active" : ""}`}
             onClick={() => setView("studio")}
-            title="Студия: чат, агент и Live Preview"
           >
             <MessageSquareCode size={18} />
-            <span className="nav-label">Чат</span>
+            <span className="nav-label">{tr(lang, "navChat")}</span>
           </button>
 
           <button
             type="button"
             className={`nav-btn ${view === "tierer" ? "active" : ""}`}
             onClick={() => setView("tierer")}
-            title="4-уровневый планировщик VRAM / RAM / NVMe"
           >
             <Layers size={18} />
-            <span className="nav-label">Слои</span>
+            <span className="nav-label">{tr(lang, "navLayers")}</span>
           </button>
 
           <button
             type="button"
             className={`nav-btn ${view === "models" ? "active" : ""}`}
             onClick={() => setView("models")}
-            title="Модели, загрузчик и железо"
           >
             <Box size={18} />
-            <span className="nav-label">Модели</span>
+            <span className="nav-label">{tr(lang, "navModels")}</span>
           </button>
 
           <button
             type="button"
             className={`nav-btn ${view === "monitor" ? "active" : ""}`}
             onClick={() => setView("monitor")}
-            title="Телеметрия GPU/RAM и логи"
           >
             <Activity size={18} />
-            <span className="nav-label">Монитор</span>
+            <span className="nav-label">{tr(lang, "navMonitor")}</span>
           </button>
 
           <button
             type="button"
             className={`nav-btn ${view === "connect" ? "active" : ""}`}
             onClick={() => setView("connect")}
-            title="Подключение OpenAI/Anthropic API и Ollama"
           >
             <Plug size={18} />
-            <span className="nav-label">API</span>
+            <span className="nav-label">{tr(lang, "navConnect")}</span>
           </button>
         </nav>
 
         <main className="main-stage">
-          <DownloadTray tasks={downloads} onCancel={(id) => void handleCancelDownload(id)} />
+          <DownloadTray tasks={downloads} onCancel={(id) => void api.cancelDownload(id)} />
 
           {actionMsg && (
             <div
@@ -358,79 +401,88 @@ export function App() {
             >
               <span>{actionMsg}</span>
               <button type="button" className="btn sm" onClick={() => setActionMsg(null)}>
-                Скрыть
+                ×
               </button>
             </div>
           )}
 
-          {view === "studio" && (
-            <StudioView
-              activeModelId={activeModelId}
-              models={state.models}
-              engine={engine}
-              onInstallRuntime={(b) => void handleInstallRuntime(b)}
-              onDownloadModel={(id) => void handleDownloadModel({ modelId: id })}
-              onLaunchModel={(id) => void handleLaunchEngine(id)}
-              onOpenTab={(t) => setView(t)}
-            />
-          )}
+          <div key={view} className="view-enter">
+            {view === "studio" && (
+              <StudioView
+                lang={lang}
+                activeModelId={activeModelId}
+                models={state.models}
+                engine={engine}
+                initialChats={state.chats ?? []}
+                onChatsChanged={handleChatsChanged}
+                onInstallRuntime={(b) => void handleInstallRuntime(b)}
+                onDownloadModel={(id) => void handleDownloadModel({ modelId: id })}
+                onLaunchModel={(id) => void handleLaunchEngine(id)}
+                onOpenTab={(t) => setView(t)}
+              />
+            )}
 
-          {view === "tierer" && (
-            <TierVisualizer
-              plan={currentPlan}
-              models={state.models}
-              options={planOptions}
-              onModelChange={handleModelChange}
-              onOptionsChange={handleOptionsChange}
-              onLaunch={() => void handleLaunchEngine()}
-            />
-          )}
+            {view === "tierer" && (
+              <TierVisualizer
+                plan={currentPlan}
+                models={state.models}
+                options={planOptions}
+                onModelChange={handleModelChange}
+                onOptionsChange={handleOptionsChange}
+                onLaunch={() => void handleLaunchEngine()}
+              />
+            )}
 
-          {view === "models" && (
-            <ModelsView
-              hardware={state.hardware.active}
-              detectedHardware={state.hardware.detected}
-              presets={state.hardware.presets}
-              models={state.models}
-              modelDirs={state.modelDirs ?? []}
-              activeModelId={activeModelId}
-              modelsDir={state.modelsDir}
-              engine={engine}
-              onSelectHardware={handleSelectHardware}
-              onOpenPlanner={(id) => {
-                handleModelChange(id);
-                setView("tierer");
-              }}
-              onModelsUpdated={(models, nextId, modelDirs) => {
-                setState((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        models,
-                        modelDirs: modelDirs ?? prev.modelDirs
-                      }
-                    : prev
-                );
-                if (nextId) handleModelChange(nextId);
-              }}
-              onInstallRuntime={(b) => void handleInstallRuntime(b)}
-              onDownloadModel={(p) => void handleDownloadModel(p)}
-              onLaunchModel={(id) => {
-                void handleLaunchEngine(id);
-                setView("studio");
-              }}
-            />
-          )}
+            {view === "models" && (
+              <ModelsView
+                lang={lang}
+                hardware={state.hardware.active}
+                detectedHardware={state.hardware.detected}
+                presets={state.hardware.presets}
+                models={state.models}
+                modelDirs={state.modelDirs ?? []}
+                activeModelId={activeModelId}
+                modelsDir={state.modelsDir}
+                engine={engine}
+                onSelectHardware={handleSelectHardware}
+                onOpenPlanner={(id) => {
+                  handleModelChange(id);
+                  setView("tierer");
+                }}
+                onModelsUpdated={(models, nextId, modelDirs) => {
+                  setState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          models,
+                          modelDirs: modelDirs ?? prev.modelDirs
+                        }
+                      : prev
+                  );
+                  if (nextId) handleModelChange(nextId);
+                }}
+                onInstallRuntime={(b) => void handleInstallRuntime(b)}
+                onDownloadModel={(p) => void handleDownloadModel(p)}
+                onLaunchModel={(id) => {
+                  void handleLaunchEngine(id);
+                  setView("studio");
+                }}
+              />
+            )}
 
-          {view === "monitor" && <MonitorView telemetry={telemetry} logs={logs} />}
+            {view === "monitor" && <MonitorView telemetry={telemetry} logs={logs} />}
 
-          {view === "connect" && (
-            <ConnectView
-              activeModelId={activeModelId}
-              engine={engine}
-              onEngineUpdated={handleEngineUpdated}
-            />
-          )}
+            {view === "connect" && (
+              <ConnectView
+                lang={lang}
+                activeModelId={activeModelId}
+                engine={engine}
+                network={state.network}
+                onEngineUpdated={handleEngineUpdated}
+                onNetworkUpdated={handleNetworkUpdated}
+              />
+            )}
+          </div>
         </main>
       </div>
 
@@ -438,26 +490,26 @@ export function App() {
         <div className="status-group">
           <span>
             <span className={`dot ${statusDot}`} />
-            {engine.status === "running" && `Запущен (${engine.mode})`}
-            {engine.status === "starting" && "Загрузка весов..."}
-            {engine.status === "stopped" && "Движок остановлен"}
-            {engine.status === "error" && "Требуется настройка"}
+            {engine.status === "running" && `${tr(lang, "engineRunning")} (${engine.mode})`}
+            {engine.status === "starting" && tr(lang, "engineStarting")}
+            {engine.status === "stopped" && tr(lang, "engineStopped")}
+            {engine.status === "error" && tr(lang, "engineError")}
           </span>
           <span>
             <span className="dot vram" />
-            VRAM {currentPlan.tiers.vram.usedGb}/{state.hardware.active.vramGb}Г
+            VRAM {currentPlan.tiers.vram.usedGb}/{state.hardware.active.vramGb}G
           </span>
           <span>
             <span className="dot ram" />
-            RAM {currentPlan.tiers.ram.usedGb}/{state.hardware.active.ramGb}Г
+            RAM {currentPlan.tiers.ram.usedGb}/{state.hardware.active.ramGb}G
           </span>
           <span>
             <span className="dot ssd" />
-            NVMe {state.hardware.active.freeDiskGb}Г свободно
+            NVMe {state.hardware.active.freeDiskGb}G free
           </span>
         </div>
         <div className="status-group">
-          <span>{state.hardware.active.name}</span>
+          <span>{state.network.enabled ? "Host Mode: ON" : state.hardware.active.name}</span>
           <span>OpenAI + Anthropic API · :11435</span>
         </div>
       </footer>

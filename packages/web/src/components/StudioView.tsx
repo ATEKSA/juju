@@ -5,34 +5,48 @@ import {
   CheckCircle2,
   Code2,
   Download,
+  ExternalLink,
   Eye,
   FileText,
   Folder,
+  FolderOpen,
+  MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Play,
   RefreshCw,
   Save,
+  Search,
   Send,
   ShieldAlert,
-  X
+  Trash2,
+  Wifi,
+  Wrench,
+  X,
+  Youtube,
+  Zap
 } from "lucide-react";
-import type { EngineRuntimeState, ModelSpec, PendingToolApproval, WorkspaceNode } from "@simple/shared";
-import { api, streamChatCompletion } from "../api";
+import type {
+  EngineRuntimeState,
+  ModelSpec,
+  PendingToolApproval,
+  SavedChatMessage,
+  SavedChatSession,
+  WorkspaceNode
+} from "@simple/shared";
+import { api, streamChatCompletion, type YouTubeSearchItem } from "../api";
+import { tr, type Lang } from "../i18n";
 import { MarkdownBody } from "./MarkdownBody";
 
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  thinking?: string;
-  approvalId?: string;
-}
-
 interface Props {
+  lang: Lang;
   activeModelId: string;
   models: ModelSpec[];
   engine: EngineRuntimeState;
+  initialChats: SavedChatSession[];
+  onChatsChanged: (chats: SavedChatSession[]) => void;
   onInstallRuntime: (backend: "vulkan" | "cuda" | "cpu") => void;
   onDownloadModel: (modelId: string) => void;
   onLaunchModel: (modelId: string) => void;
@@ -40,23 +54,33 @@ interface Props {
 }
 
 export function StudioView({
+  lang,
   activeModelId,
   models,
   engine,
+  initialChats,
+  onChatsChanged,
   onInstallRuntime,
   onDownloadModel,
   onLaunchModel,
   onOpenTab
 }: Props) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chats, setChats] = useState<SavedChatSession[]>(initialChats);
+  const [activeChatId, setActiveChatId] = useState<string | null>(initialChats[0]?.id ?? null);
+  const [messages, setMessages] = useState<SavedChatMessage[]>(initialChats[0]?.messages ?? []);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [agentMode, setAgentMode] = useState(true);
+  const [fastMode, setFastMode] = useState(false);
+  const [showSidebar, setShowSidebar] = useState(true);
   const [showDrawer, setShowDrawer] = useState(true);
-  const [drawerTab, setDrawerTab] = useState<"preview" | "files" | "approvals">("preview");
+  const [drawerTab, setDrawerTab] = useState<"preview" | "youtube" | "files" | "approvals">("preview");
 
+  // Workspace
   const [tree, setTree] = useState<WorkspaceNode[]>([]);
   const [workspaceRoot, setWorkspaceRoot] = useState("");
+  const [workspaceInput, setWorkspaceInput] = useState("");
+  const [workspaceErr, setWorkspaceErr] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string>("index.html");
   const [fileContent, setFileContent] = useState("");
   const [fileDirty, setFileDirty] = useState(false);
@@ -64,16 +88,28 @@ export function StudioView({
   const [previewNonce, setPreviewNonce] = useState(1);
   const [approvals, setApprovals] = useState<PendingToolApproval[]>([]);
 
+  // YouTube & Web Drawer
+  const [ytQuery, setYtQuery] = useState("");
+  const [ytResults, setYtResults] = useState<YouTubeSearchItem[]>([]);
+  const [ytEmbedUrl, setYtEmbedUrl] = useState<string | null>(null);
+  const [ytLoading, setYtLoading] = useState(false);
+  const [ytErr, setYtErr] = useState<string | null>(null);
+
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const downloadedModels = models.filter((m) => Boolean(m.localPath));
   const isEngineReady = engine.status === "running";
+
+  useEffect(() => {
+    setChats(initialChats);
+  }, [initialChats]);
 
   const loadWorkspace = async () => {
     try {
       const [treeRes, appRes] = await Promise.all([api.getWorkspaceTree(), api.getApprovals()]);
       setTree(treeRes.tree);
       setWorkspaceRoot(treeRes.root);
+      setWorkspaceInput(treeRes.root);
       setApprovals(appRes.approvals);
     } catch {
       // ignore
@@ -100,51 +136,127 @@ export function StudioView({
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  const persistSession = async (
+    chatId: string | null,
+    nextMsgs: SavedChatMessage[],
+    firstPrompt?: string
+  ): Promise<string> => {
+    const existing = chatId ? chats.find((c) => c.id === chatId) : undefined;
+    const autoTitle =
+      existing && existing.title !== "Новый чат" && existing.title !== "New chat"
+        ? existing.title
+        : (firstPrompt || nextMsgs[0]?.content || tr(lang, "newChat")).slice(0, 46);
+
+    const res = await api.saveChat({
+      id: chatId ?? undefined,
+      title: autoTitle,
+      modelId: activeModelId,
+      createdAt: existing?.createdAt ?? Date.now(),
+      messages: nextMsgs
+    });
+    setChats(res.chats);
+    onChatsChanged(res.chats);
+    setActiveChatId(res.chat.id);
+    return res.chat.id;
+  };
+
+  const handleNewChat = async () => {
+    if (streaming) return;
+    const res = await api.saveChat({ title: tr(lang, "newChat"), modelId: activeModelId, messages: [] });
+    setChats(res.chats);
+    onChatsChanged(res.chats);
+    setActiveChatId(res.chat.id);
+    setMessages([]);
+  };
+
+  const handleSelectChat = (chat: SavedChatSession) => {
+    if (streaming) return;
+    setActiveChatId(chat.id);
+    setMessages(chat.messages);
+  };
+
+  const handleDeleteChat = async (id: string) => {
+    const res = await api.deleteChat(id);
+    setChats(res.chats);
+    onChatsChanged(res.chats);
+    if (activeChatId === id) {
+      const next = res.chats[0];
+      setActiveChatId(next?.id ?? null);
+      setMessages(next?.messages ?? []);
+    }
+  };
+
   const handleSend = async (customText?: string) => {
     const text = (customText ?? input).trim();
     if (!text || streaming) return;
 
-    const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: "user", content: text };
-    const assistantId = `a-${Date.now() + 1}`;
-    const nextHistory = [...messages, userMsg];
+    const now = Date.now();
+    const userMsg: SavedChatMessage = { id: `u-${now}`, role: "user", content: text, createdAt: now };
+    const assistantId = `a-${now + 1}`;
+    const baseHistory = [...messages, userMsg];
+    const draftAssistant: SavedChatMessage = {
+      id: assistantId,
+      role: "assistant",
+      content: "",
+      thinking: "",
+      toolLog: [],
+      createdAt: now + 1
+    };
 
-    setMessages([...nextHistory, { id: assistantId, role: "assistant", content: "", thinking: "" }]);
+    let currentMsgs = [...baseHistory, draftAssistant];
+    setMessages(currentMsgs);
     setInput("");
     setStreaming(true);
+
+    let currentChatId = activeChatId;
+    try {
+      currentChatId = await persistSession(currentChatId, baseHistory, text);
+    } catch {
+      // continue even if disk save fails
+    }
 
     try {
       await streamChatCompletion({
         model: activeModelId,
         agentMode,
-        messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
-        onDelta: ({ content, thinking, approval }) => {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...m,
-                    content: m.content + (content ?? ""),
-                    thinking: (m.thinking ?? "") + (thinking ?? ""),
-                    approvalId: approval?.id ?? m.approvalId
-                  }
-                : m
-            )
+        fastMode,
+        uiLang: lang,
+        messages: baseHistory.map((m) => ({ role: m.role, content: m.content })),
+        onDelta: ({ content, thinking, approval, toolEvent, youtubeEmbedUrl }) => {
+          currentMsgs = currentMsgs.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  content: m.content + (content ?? ""),
+                  thinking: (m.thinking ?? "") + (thinking ?? ""),
+                  approvalId: approval?.id ?? m.approvalId,
+                  youtubeEmbedUrl: youtubeEmbedUrl ?? m.youtubeEmbedUrl,
+                  toolLog: toolEvent ? [...(m.toolLog ?? []), toolEvent] : m.toolLog
+                }
+              : m
           );
+          setMessages(currentMsgs);
+
           if (approval) {
             setApprovals((prev) => [approval, ...prev.filter((a) => a.id !== approval.id)]);
+          }
+          if (youtubeEmbedUrl) {
+            setYtEmbedUrl(youtubeEmbedUrl);
+            setShowDrawer(true);
+            setDrawerTab("youtube");
           }
         }
       });
     } catch (err) {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === assistantId
-            ? { ...m, content: `**Ошибка:** ${(err as Error).message}` }
-            : m
-        )
+      currentMsgs = currentMsgs.map((m) =>
+        m.id === assistantId
+          ? { ...m, content: `**Error:** ${(err as Error).message}` }
+          : m
       );
+      setMessages(currentMsgs);
     } finally {
       setStreaming(false);
+      void persistSession(currentChatId, currentMsgs, text).catch(() => undefined);
     }
   };
 
@@ -170,9 +282,47 @@ export function StudioView({
     if (!selectedFile) return;
     await api.writeWorkspaceFile(selectedFile, fileContent);
     setFileDirty(false);
-    setSaveNote("Сохранено");
+    setSaveNote(tr(lang, "saved"));
     setPreviewNonce((n) => n + 1);
     setTimeout(() => setSaveNote(""), 1800);
+  };
+
+  const handleChangeWorkspaceRoot = async () => {
+    if (!workspaceInput.trim()) return;
+    setWorkspaceErr(null);
+    try {
+      const res = await api.setWorkspaceRoot(workspaceInput.trim());
+      setWorkspaceRoot(res.root);
+      setTree(res.tree);
+      setSelectedFile("");
+      setFileContent("");
+    } catch (err) {
+      setWorkspaceErr((err as Error).message);
+    }
+  };
+
+  const handleYoutubeSearch = async () => {
+    const q = ytQuery.trim();
+    if (!q) return;
+    setYtErr(null);
+
+    // Direct YouTube link pasted? Embed immediately!
+    const ytMatch = /(?:v=|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{11})/.exec(q);
+    if (ytMatch) {
+      setYtEmbedUrl(`https://www.youtube.com/embed/${ytMatch[1]}`);
+      return;
+    }
+
+    setYtLoading(true);
+    try {
+      const res = await api.youtubeSearch(q);
+      setYtResults(res.items);
+      if (res.items[0]) setYtEmbedUrl(res.items[0].embedUrl);
+    } catch (err) {
+      setYtErr((err as Error).message);
+    } finally {
+      setYtLoading(false);
+    }
   };
 
   const renderTree = (nodes: WorkspaceNode[], depth = 0) =>
@@ -204,35 +354,118 @@ export function StudioView({
     ));
 
   const pendingCount = approvals.filter((a) => a.status === "pending").length;
+  const gridClass =
+    !showSidebar && !showDrawer
+      ? "studio-3col chat-only"
+      : !showSidebar
+        ? "studio-3col no-sidebar"
+        : !showDrawer
+          ? "studio-3col no-drawer"
+          : "studio-3col";
 
   return (
-    <div className={`studio-split ${showDrawer ? "" : "chat-only"}`}>
-      {/* Left: Chat + Setup Wizard + Agent Approvals */}
+    <div className={gridClass}>
+      {/* Left: Persistent Saved Chats Sidebar */}
+      {showSidebar && (
+        <aside className="chat-sidebar">
+          <div className="chat-sidebar-head">
+            <strong style={{ fontSize: 13 }}>{tr(lang, "chatsTitle")}</strong>
+            <button type="button" className="btn sm primary" onClick={() => void handleNewChat()}>
+              <MessageSquarePlus size={13} />
+              {tr(lang, "newChat")}
+            </button>
+          </div>
+          <div className="chat-hist-list">
+            {chats.length === 0 ? (
+              <div style={{ padding: 10, fontSize: 12, color: "var(--ink-subtle)" }}>
+                {tr(lang, "noChats")}
+              </div>
+            ) : (
+              chats.map((c) => (
+                <div
+                  key={c.id}
+                  className={`chat-hist-item ${c.id === activeChatId ? "active" : ""}`}
+                  onClick={() => handleSelectChat(c)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleSelectChat(c);
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="chat-hist-title">{c.title}</div>
+                    <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-subtle)" }}>
+                      {c.messages.length} msg
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="chat-hist-del"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteChat(c.id);
+                    }}
+                    title="Delete"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Center: Chat + Agent Approvals */}
       <div className="chat-pane">
         <div className="chat-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setShowSidebar((v) => !v)}
+              title={tr(lang, "chatsTitle")}
+            >
+              {showSidebar ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+            </button>
             <Bot size={15} color="var(--tier-vram)" />
-            <span style={{ fontWeight: 600, fontSize: 13.5 }}>Локальный ИИ-чат</span>
+            <span style={{ fontWeight: 600, fontSize: 13.5, whiteSpace: "nowrap" }}>
+              {tr(lang, "localChatTitle")}
+            </span>
+            {engine.mode === "remote-peer" && (
+              <span className="pill ssd-stream" title={engine.remotePeerName ?? ""}>
+                <Wifi size={12} /> {tr(lang, "remoteBadge")}
+              </span>
+            )}
             <span className={`pill ${isEngineReady ? "optimal" : "tight"}`}>
-              {engine.status === "running" && (engine.activeModelName || "Запущен")}
-              {engine.status === "starting" && "Загрузка весов в память..."}
-              {engine.status === "stopped" && "Движок остановлен"}
-              {engine.status === "error" && "Требуется настройка"}
+              {engine.status === "running" && (engine.activeModelName || tr(lang, "engineRunning"))}
+              {engine.status === "starting" && tr(lang, "engineStarting")}
+              {engine.status === "stopped" && tr(lang, "engineStopped")}
+              {engine.status === "error" && tr(lang, "engineError")}
             </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className={`btn sm ${fastMode ? "primary" : ""}`}
+              onClick={() => setFastMode((v) => !v)}
+              title="Disable slow thinking tokens for instant replies"
+            >
+              <Zap size={12} />
+              {fastMode ? tr(lang, "fastOn") : tr(lang, "fastOff")}
+            </button>
             <button
               type="button"
               className={`btn sm ${agentMode ? "primary" : ""}`}
               onClick={() => setAgentMode((v) => !v)}
             >
-              Агент: {agentMode ? "вкл" : "выкл"}
+              {agentMode ? tr(lang, "agentOn") : tr(lang, "agentOff")}
             </button>
             <button
               type="button"
               className="btn sm"
               onClick={() => setShowDrawer((v) => !v)}
-              title={showDrawer ? "Скрыть воркспейс" : "Показать воркспейс"}
             >
               {showDrawer ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
             </button>
@@ -240,33 +473,29 @@ export function StudioView({
         </div>
 
         <div className="chat-messages">
-          {/* Honest 1-click Live Setup Card when no real model is running yet */}
           {!isEngineReady && (
             <div className="panel" style={{ maxWidth: 680 }}>
               <div className="panel-head" style={{ marginBottom: 10 }}>
                 <div>
-                  <h2 className="panel-title">Запуск реальной локальной нейросети</h2>
-                  <div className="panel-sub">
-                    Без заглушек: скачай движок и модель прямо здесь в 2 клика — всё сохранится локально на твоём ПК.
-                  </div>
+                  <h2 className="panel-title">{tr(lang, "setupTitle")}</h2>
+                  <div className="panel-sub">{tr(lang, "setupDesc")}</div>
                 </div>
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {/* Step 1: llama-server */}
                 <div className="setup-step">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       {engine.llamaFound ? (
                         <CheckCircle2 size={16} color="var(--status-ok)" />
                       ) : (
-                        <span className="pill">Шаг 1</span>
+                        <span className="pill">{tr(lang, "step1")}</span>
                       )}
-                      <strong>Движок llama-server</strong>
+                      <strong>{tr(lang, "engineLabel")}</strong>
                     </div>
                     {engine.llamaFound ? (
                       <span className="mono" style={{ fontSize: 12, color: "var(--status-ok)" }}>
-                        Установлен
+                        {tr(lang, "installed")}
                       </span>
                     ) : (
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -276,7 +505,7 @@ export function StudioView({
                           onClick={() => onInstallRuntime("vulkan")}
                         >
                           <Download size={13} />
-                          Скачать Vulkan (RTX / AMD / Intel)
+                          {tr(lang, "dlVulkan")}
                         </button>
                         <button
                           type="button"
@@ -284,26 +513,25 @@ export function StudioView({
                           onClick={() => onInstallRuntime("cuda")}
                         >
                           <Download size={13} />
-                          Скачать CUDA (NVIDIA)
+                          {tr(lang, "dlCuda")}
                         </button>
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* Step 2: GGUF Model */}
                 <div className="setup-step">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       {downloadedModels.length > 0 ? (
                         <CheckCircle2 size={16} color="var(--status-ok)" />
                       ) : (
-                        <span className="pill">Шаг 2</span>
+                        <span className="pill">{tr(lang, "step2")}</span>
                       )}
-                      <strong>Веса модели (.gguf)</strong>
+                      <strong>{tr(lang, "weightsLabel")}</strong>
                     </div>
                     <button type="button" className="btn sm" onClick={() => onOpenTab("models")}>
-                      Все модели и Hugging Face
+                      {tr(lang, "allModelsBtn")}
                     </button>
                   </div>
 
@@ -318,7 +546,7 @@ export function StudioView({
                           onClick={() => onLaunchModel(m.id)}
                         >
                           <Play size={13} />
-                          Запустить {m.provider === "LM Studio" ? "[LM Studio] " : ""}
+                          {tr(lang, "launch")} {m.provider === "LM Studio" ? "[LM Studio] " : ""}
                           {m.name}
                         </button>
                       ))}
@@ -331,15 +559,15 @@ export function StudioView({
                         onClick={() => onDownloadModel("qwen3-4b-q4")}
                       >
                         <Download size={13} />
-                        Qwen3-4B (2.5 ГБ · быстрый старт)
+                        Qwen3-4B (2.5 GB)
                       </button>
                       <button
                         type="button"
                         className="btn sm"
-                        onClick={() => onDownloadModel("qwen2-5-coder-7b-q4")}
+                        onClick={() => onDownloadModel("qwen3-8b-q4")}
                       >
                         <Download size={13} />
-                        Qwen2.5-Coder-7B (4.7 ГБ)
+                        Qwen3-8B (5.0 GB)
                       </button>
                       <button
                         type="button"
@@ -347,20 +575,20 @@ export function StudioView({
                         onClick={() => onDownloadModel("qwen3-30b-a3b-q4")}
                       >
                         <Download size={13} />
-                        Qwen3-30B-A3B MoE (18.6 ГБ)
+                        Qwen3-30B-A3B MoE (18.6 GB)
                       </button>
                     </div>
                   )}
                 </div>
 
                 <div style={{ fontSize: 12.5, color: "var(--ink-subtle)" }}>
-                  Уже установлен Ollama или LM Studio?{" "}
+                  {tr(lang, "connectFriendHint")}{" "}
                   <button
                     type="button"
                     className="link-btn"
                     onClick={() => onOpenTab("connect")}
                   >
-                    Подключить внешний локальный сервер
+                    {tr(lang, "connectFriendLink")}
                   </button>
                 </div>
               </div>
@@ -375,12 +603,29 @@ export function StudioView({
             return (
               <div key={msg.id} className={`msg ${msg.role}`}>
                 <div className="msg-role">
-                  <span>{msg.role === "user" ? "Вы" : engine.activeModelName ?? "Локальная модель"}</span>
+                  <span>
+                    {msg.role === "user"
+                      ? lang === "en"
+                        ? "You"
+                        : "Вы"
+                      : engine.activeModelName ?? "SiMplE"}
+                  </span>
                 </div>
+
+                {msg.toolLog && msg.toolLog.length > 0 && (
+                  <div className="tool-pills">
+                    {msg.toolLog.map((tl, idx) => (
+                      <span key={idx} className={`tool-pill ${tl.ok ? "ok" : "err"}`}>
+                        <Wrench size={11} />
+                        {tl.summary}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {msg.thinking && (
                   <details className="thinking-box">
-                    <summary>Ход рассуждений</summary>
+                    <summary>{tr(lang, "thinkingTitle")}</summary>
                     <div style={{ marginTop: 6, whiteSpace: "pre-wrap" }}>{msg.thinking}</div>
                   </details>
                 )}
@@ -390,7 +635,7 @@ export function StudioView({
                     msg.content
                   ) : (
                     <MarkdownBody
-                      text={msg.content || (streaming ? "Генерирую ответ..." : "")}
+                      text={msg.content || (streaming ? "..." : "")}
                       onApplyHtml={(html) => void handleApplyHtmlQuick(html)}
                     />
                   )}
@@ -401,14 +646,14 @@ export function StudioView({
                     <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                       <strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center", gap: 6 }}>
                         <ShieldAlert size={14} color="var(--tier-ram)" />
-                        Запрос агента: {linkedApproval.summary}
+                        {tr(lang, "agentRequest")}: {linkedApproval.summary}
                       </strong>
                       <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
                         {linkedApproval.toolName}
                       </span>
                     </div>
                     <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                      Цель: {String(linkedApproval.args.path ?? linkedApproval.args.command ?? "")}
+                      {String(linkedApproval.args.path ?? linkedApproval.args.url ?? linkedApproval.args.command ?? "")}
                     </div>
                     {linkedApproval.status === "pending" ? (
                       <div className="approval-actions">
@@ -418,7 +663,7 @@ export function StudioView({
                           onClick={() => void handleApproval(linkedApproval.id, "approve")}
                         >
                           <Check size={13} />
-                          Подтвердить и применить
+                          {tr(lang, "approveBtn")}
                         </button>
                         <button
                           type="button"
@@ -426,7 +671,7 @@ export function StudioView({
                           onClick={() => void handleApproval(linkedApproval.id, "deny")}
                         >
                           <X size={13} />
-                          Отклонить
+                          {tr(lang, "denyBtn")}
                         </button>
                       </div>
                     ) : (
@@ -448,16 +693,23 @@ export function StudioView({
               <button
                 type="button"
                 className="btn sm"
-                onClick={() => void handleSend("Создай красивый интерактивный таймер Помодоро в index.html")}
+                onClick={() => void handleSend(tr(lang, "quickTimer"))}
               >
-                Создать таймер в index.html
+                {tr(lang, "quickTimer")}
               </button>
               <button
                 type="button"
                 className="btn sm"
-                onClick={() => void handleSend("Сделай мини-игру Змейка на HTML5 Canvas в index.html")}
+                onClick={() => void handleSend(tr(lang, "quickYt"))}
               >
-                Сделать Змейку в index.html
+                <Youtube size={12} /> {tr(lang, "quickYt")}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void handleSend(tr(lang, "quickFiles"))}
+              >
+                {tr(lang, "quickFiles")}
               </button>
             </div>
           )}
@@ -465,9 +717,7 @@ export function StudioView({
             <textarea
               className="composer-input"
               placeholder={
-                isEngineReady
-                  ? "Напиши задачу для живой локальной нейросети (Enter — отправить)..."
-                  : "Сначала установи llama-server и запусти модель выше (или подключи Ollama)..."
+                isEngineReady ? tr(lang, "chatPlaceholderReady") : tr(lang, "chatPlaceholderStopped")
               }
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -486,13 +736,13 @@ export function StudioView({
               onClick={() => void handleSend()}
             >
               <Send size={14} />
-              Отправить
+              {tr(lang, "send")}
             </button>
           </div>
         </div>
       </div>
 
-      {/* Right: Live Preview + Workspace Files + Approvals */}
+      {/* Right: Live Preview + YouTube/Browser + Workspace Files + Approvals */}
       {showDrawer && (
         <div className="workspace-pane">
           <div className="tab-strip">
@@ -503,7 +753,15 @@ export function StudioView({
                 onClick={() => setDrawerTab("preview")}
               >
                 <Eye size={13} style={{ marginRight: 5, verticalAlign: -2 }} />
-                Превью
+                {tr(lang, "tabPreview")}
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${drawerTab === "youtube" ? "active" : ""}`}
+                onClick={() => setDrawerTab("youtube")}
+              >
+                <Youtube size={13} style={{ marginRight: 5, verticalAlign: -2 }} />
+                {tr(lang, "tabYoutube")}
               </button>
               <button
                 type="button"
@@ -511,14 +769,15 @@ export function StudioView({
                 onClick={() => setDrawerTab("files")}
               >
                 <Code2 size={13} style={{ marginRight: 5, verticalAlign: -2 }} />
-                Файлы
+                {tr(lang, "tabFiles")}
               </button>
               <button
                 type="button"
                 className={`tab-btn ${drawerTab === "approvals" ? "active" : ""}`}
                 onClick={() => setDrawerTab("approvals")}
               >
-                Действия{pendingCount > 0 ? ` (${pendingCount})` : ""}
+                {tr(lang, "tabActions")}
+                {pendingCount > 0 ? ` (${pendingCount})` : ""}
               </button>
             </div>
             {drawerTab === "preview" && (
@@ -526,10 +785,9 @@ export function StudioView({
                 type="button"
                 className="btn sm"
                 onClick={() => setPreviewNonce((n) => n + 1)}
-                title="Обновить превью"
               >
                 <RefreshCw size={13} />
-                Обновить
+                {tr(lang, "refresh")}
               </button>
             )}
           </div>
@@ -538,61 +796,174 @@ export function StudioView({
             <iframe
               key={previewNonce}
               className="preview-frame"
-              title="Live Preview воркспейса"
+              title="Live Preview"
               src={`/api/workspace/preview/index.html?v=${previewNonce}`}
               sandbox="allow-scripts allow-forms"
             />
           )}
 
-          {drawerTab === "files" && (
-            <div className="files-split">
-              <div className="file-tree">
-                <div
-                  className="mono"
-                  style={{
-                    fontSize: 11,
-                    color: "var(--ink-subtle)",
-                    padding: "4px 8px 8px",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis"
+          {drawerTab === "youtube" && (
+            <div className="yt-pane">
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="input"
+                  value={ytQuery}
+                  onChange={(e) => setYtQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleYoutubeSearch();
                   }}
-                  title={workspaceRoot}
+                  placeholder={tr(lang, "ytPlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={ytLoading}
+                  onClick={() => void handleYoutubeSearch()}
                 >
-                  {workspaceRoot.split(/[\\/]/).slice(-1)[0] || "workspace"}
-                </div>
-                {renderTree(tree)}
+                  <Search size={14} />
+                  {tr(lang, "ytSearch")}
+                </button>
               </div>
-              <div className="code-editor-wrap">
-                <div className="code-editor-bar">
-                  <span className="mono">{selectedFile}</span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    {saveNote && <span style={{ color: "var(--status-ok)" }}>{saveNote}</span>}
+
+              {ytErr && <div className="alert-item err">{ytErr}</div>}
+
+              {ytEmbedUrl && (
+                <iframe
+                  className="yt-player"
+                  src={ytEmbedUrl}
+                  title="YouTube Player"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                />
+              )}
+
+              {ytResults.map((v) => (
+                <div key={v.videoId} className="yt-card">
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{v.title}</div>
+                  <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
+                    {v.channel} · {v.duration} {v.views ? `· ${v.views}` : ""}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <button
                       type="button"
                       className="btn sm primary"
-                      disabled={!fileDirty}
-                      onClick={() => void handleSaveFile()}
+                      onClick={() => setYtEmbedUrl(v.embedUrl)}
                     >
-                      <Save size={13} />
-                      Сохранить файл
+                      <Play size={12} /> Watch
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => void api.openBrowser(v.url)}
+                    >
+                      <ExternalLink size={12} /> {tr(lang, "ytOpenBrowser")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={!isEngineReady}
+                      onClick={() =>
+                        void handleSend(
+                          lang === "en"
+                            ? `Watch this YouTube video and summarize key points: ${v.url}`
+                            : `Посмотри это видео на YouTube (youtube_watch) и сделай краткий пересказ: ${v.url}`
+                        )
+                      }
+                    >
+                      <Bot size={12} /> {tr(lang, "ytAskAi")}
                     </button>
                   </div>
                 </div>
-                <textarea
-                  className="code-textarea"
-                  value={fileContent}
-                  spellCheck={false}
-                  onChange={(e) => {
-                    setFileContent(e.target.value);
-                    setFileDirty(true);
-                  }}
+              ))}
+            </div>
+          )}
+
+          {drawerTab === "files" && (
+            <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
+              {/* Workspace Folder Selector — lets Remote Friend GPU Agent see ANY local project folder! */}
+              <div
+                style={{
+                  display: "flex",
+                  gap: 6,
+                  padding: "8px 10px",
+                  borderBottom: "1px solid var(--border)",
+                  background: "var(--bg-panel)"
+                }}
+              >
+                <input
+                  className="input mono"
+                  style={{ fontSize: 12 }}
+                  value={workspaceInput}
+                  onChange={(e) => setWorkspaceInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-                      e.preventDefault();
-                      void handleSaveFile();
-                    }
+                    if (e.key === "Enter") void handleChangeWorkspaceRoot();
                   }}
+                  placeholder={tr(lang, "workspaceFolderPlaceholder")}
                 />
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => void handleChangeWorkspaceRoot()}
+                >
+                  <FolderOpen size={13} />
+                  {tr(lang, "openFolder")}
+                </button>
+              </div>
+              {workspaceErr && (
+                <div className="alert-item err" style={{ margin: 8 }}>
+                  {workspaceErr}
+                </div>
+              )}
+
+              <div className="files-split">
+                <div className="file-tree">
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 11,
+                      color: "var(--ink-subtle)",
+                      padding: "4px 8px 8px",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis"
+                    }}
+                    title={workspaceRoot}
+                  >
+                    {workspaceRoot.split(/[\\/]/).slice(-1)[0] || "workspace"}
+                  </div>
+                  {renderTree(tree)}
+                </div>
+                <div className="code-editor-wrap">
+                  <div className="code-editor-bar">
+                    <span className="mono">{selectedFile || "—"}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      {saveNote && <span style={{ color: "var(--status-ok)" }}>{saveNote}</span>}
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        disabled={!fileDirty || !selectedFile}
+                        onClick={() => void handleSaveFile()}
+                      >
+                        <Save size={13} />
+                        {tr(lang, "saveFile")}
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    className="code-textarea"
+                    value={fileContent}
+                    spellCheck={false}
+                    onChange={(e) => {
+                      setFileContent(e.target.value);
+                      setFileDirty(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                        e.preventDefault();
+                        void handleSaveFile();
+                      }
+                    }}
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -602,7 +973,7 @@ export function StudioView({
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {approvals.length === 0 ? (
                   <div className="panel" style={{ color: "var(--ink-muted)" }}>
-                    Агент ещё не запрашивал изменение файлов или запуск команд.
+                    {lang === "en" ? "No agent actions yet." : "Агент ещё не запрашивал действия."}
                   </div>
                 ) : (
                   approvals.map((a) => (
@@ -612,7 +983,7 @@ export function StudioView({
                         <span className="pill">{a.status}</span>
                       </div>
                       <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                        {a.toolName}: {String(a.args.path ?? a.args.command ?? "")}
+                        {a.toolName}: {String(a.args.path ?? a.args.url ?? a.args.command ?? "")}
                       </div>
                       {a.status === "pending" ? (
                         <div className="approval-actions">
@@ -621,14 +992,14 @@ export function StudioView({
                             className="btn sm primary"
                             onClick={() => void handleApproval(a.id, "approve")}
                           >
-                            Подтвердить
+                            {tr(lang, "approveBtn")}
                           </button>
                           <button
                             type="button"
                             className="btn sm danger"
                             onClick={() => void handleApproval(a.id, "deny")}
                           >
-                            Отклонить
+                            {tr(lang, "denyBtn")}
                           </button>
                         </div>
                       ) : (

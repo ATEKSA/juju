@@ -1,6 +1,7 @@
 import http from "node:http";
 import { Readable } from "node:stream";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import {
@@ -11,16 +12,27 @@ import {
   type DownloadTaskState,
   type ModelSpec,
   type PlanOptions,
+  type SavedChatSession,
   type TelemetrySnapshot
 } from "@simple/shared";
 import { HardwareProbe } from "./engine/hardwareProbe.js";
 import { LlamaRunner } from "./engine/llamaRunner.js";
 import { DownloadManager } from "./engine/downloader.js";
+import { NetworkShareManager, parsePairingInput } from "./engine/networkShare.js";
 import { WorkspaceManager } from "./workspace/workspaceManager.js";
+import { ChatStore } from "./workspace/chatStore.js";
+import {
+  fetchWebPageText,
+  openUrlInSystemBrowser,
+  searchYouTube,
+  watchYouTubeVideo
+} from "./workspace/browserTools.js";
 import {
   AGENT_TOOLS_OPENAI,
   buildAgentSystemPrompt,
-  extractAgentActions
+  extractFallbackActions,
+  splitToolCalls,
+  type ReadOnlyToolCall
 } from "./workspace/agentTools.js";
 import {
   anthropicToOpenAI,
@@ -34,33 +46,49 @@ export interface SimpleServerOptions {
   port: number;
   host?: string;
   webDistDir?: string;
-  /** Optional custom fetch implementation for deterministic testing */
   fetchImpl?: typeof fetch;
 }
+
+const REMOTE_ALLOWED_PATHS = new Set([
+  "/health",
+  "/api/peer/info",
+  "/v1/models",
+  "/v1/chat/completions",
+  "/v1/messages"
+]);
 
 export class SimpleServer {
   public readonly hardware: HardwareProbe;
   public readonly runner: LlamaRunner;
   public readonly downloader: DownloadManager;
+  public readonly network: NetworkShareManager;
   public readonly workspace: WorkspaceManager;
+  public readonly chats: ChatStore;
   private server: http.Server | null = null;
   private localModels: ModelSpec[] = [];
   private sseClients = new Set<http.ServerResponse>();
   private telemetryTimer: NodeJS.Timeout | null = null;
   private activeModelId = "qwen3-4b-q4";
-  private activePlanOptions: Partial<PlanOptions> = { ctxSize: 32768, kvQuant: "q8_0" };
+  private activePlanOptions: Partial<PlanOptions> = { ctxSize: 32768, kvQuant: "q8_0", turboMode: true };
   private fetchFn: typeof fetch;
 
   constructor(private opts: SimpleServerOptions) {
     this.hardware = new HardwareProbe(opts.rootDir);
     this.runner = new LlamaRunner(opts.rootDir);
     this.downloader = new DownloadManager();
+    this.network = new NetworkShareManager(opts.rootDir, opts.port || 11435);
     this.workspace = new WorkspaceManager(path.join(opts.rootDir, "workspace-sandbox"));
+    this.chats = new ChatStore(opts.rootDir);
     this.fetchFn = opts.fetchImpl ?? fetch;
   }
 
   async init(): Promise<void> {
-    await Promise.all([this.runner.init(), this.workspace.init()]);
+    await Promise.all([
+      this.runner.init(),
+      this.workspace.init(),
+      this.chats.init(),
+      this.network.init()
+    ]);
     await this.hardware.probeGpuLive();
     const detected = this.hardware.getDetectedProfile();
     if (detected.gpuName.includes("Определяется")) {
@@ -86,7 +114,6 @@ export class SimpleServer {
   }
 
   getAllModels(): ModelSpec[] {
-    // Annotate catalog items if matching .gguf already exists locally in models/
     const modelsDir = this.runner.getModelsDir();
     const localPaths = new Set(this.localModels.map((m) => path.basename(m.localPath ?? "").toLowerCase()));
     const enrichedCatalog = MODEL_CATALOG.map((m) => {
@@ -115,7 +142,7 @@ export class SimpleServer {
 
   async start(): Promise<{ port: number; host: string }> {
     await this.init();
-    const host = this.opts.host ?? "127.0.0.1";
+    const host = this.opts.host ?? "0.0.0.0";
 
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
@@ -174,6 +201,7 @@ export class SimpleServer {
     url: string;
     headers?: Record<string, string>;
     body?: string | Buffer | Record<string, unknown>;
+    remoteAddress?: string;
   }): Promise<{ status: number; headers: Record<string, string>; text: string; json: <T = unknown>() => T }> {
     const rawBody =
       opts.body === undefined
@@ -190,6 +218,9 @@ export class SimpleServer {
     reqStream.headers = Object.fromEntries(
       Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
     );
+    (reqStream as unknown as { socket: { remoteAddress: string } }).socket = {
+      remoteAddress: opts.remoteAddress ?? "127.0.0.1"
+    };
 
     let statusCode = 200;
     const resHeaders: Record<string, string> = {};
@@ -240,10 +271,15 @@ export class SimpleServer {
     };
   }
 
+  private isLoopback(req: http.IncomingMessage): boolean {
+    const addr = req.socket?.remoteAddress ?? "127.0.0.1";
+    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  }
+
   private async buildTelemetrySnapshot(): Promise<TelemetrySnapshot> {
     const engine = this.runner.getState();
     const plan = this.getCurrentPlan(engine.activeModelId ?? undefined);
-    const activeVram = engine.status === "running" ? plan.tiers.vram.usedGb : 0;
+    const activeVram = engine.status === "running" && engine.mode === "llama-server" ? plan.tiers.vram.usedGb : 0;
     const sampled = await this.hardware.sample(engine.lastTokPerSec, activeVram);
     return {
       timestamp: Date.now(),
@@ -288,6 +324,63 @@ export class SimpleServer {
     return JSON.parse(buf.toString("utf-8")) as T;
   }
 
+  private async executeReadOnlyTool(call: ReadOnlyToolCall): Promise<{
+    output: string;
+    summary: string;
+    youtubeEmbedUrl?: string;
+  }> {
+    if (call.name === "list_files") {
+      const tree = await this.workspace.listTree(3);
+      return {
+        summary: `Файлы воркспейса (${tree.length})`,
+        output: JSON.stringify(tree, null, 2).slice(0, 5000)
+      };
+    }
+    if (call.name === "read_file") {
+      const p = String(call.args.path ?? "");
+      const file = await this.workspace.readFile(p);
+      return {
+        summary: `Прочитан файл ${file.path} (${file.size} байт)`,
+        output: `FILE: ${file.path}\n---\n${file.content.slice(0, 7500)}`
+      };
+    }
+    if (call.name === "youtube_search") {
+      const q = String(call.args.query ?? "");
+      const items = await searchYouTube(q, 5, this.fetchFn);
+      return {
+        summary: `YouTube поиск: «${q}» (${items.length} видео)`,
+        youtubeEmbedUrl: items[0]?.embedUrl,
+        output:
+          items.length === 0
+            ? `По запросу "${q}" видео не найдены.`
+            : items
+                .map(
+                  (v, i) =>
+                    `${i + 1}. ${v.title} (${v.channel}, ${v.duration}, ${v.views})\n   URL: ${v.url}`
+                )
+                .join("\n")
+      };
+    }
+    if (call.name === "youtube_watch") {
+      const u = String(call.args.url ?? "");
+      const info = await watchYouTubeVideo(u, this.fetchFn);
+      return {
+        summary: `YouTube видео: ${info.title}`,
+        youtubeEmbedUrl: info.embedUrl,
+        output: `TITLE: ${info.title}\nCHANNEL: ${info.channel}\nURL: ${info.url}\nDESCRIPTION:\n${info.description}\n\nTRANSCRIPT:\n${info.transcript}`
+      };
+    }
+    if (call.name === "web_fetch") {
+      const u = String(call.args.url ?? "");
+      const page = await fetchWebPageText(u, this.fetchFn);
+      return {
+        summary: `Веб-страница: ${page.title}`,
+        output: `TITLE: ${page.title}\nURL: ${page.url}\nCONTENT:\n${page.text}`
+      };
+    }
+    throw new Error(`Неизвестный инструмент: ${call.name}`);
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
     const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -303,11 +396,48 @@ export class SimpleServer {
       return;
     }
 
+    // Strict security boundary for remote LAN / VPN peers:
+    // Remote clients can ONLY access inference routes + /api/peer/info with a valid Bearer token.
+    // Host PC's local files, workspace, and shell are NEVER accessible from remote IPs.
+    if (!this.isLoopback(req)) {
+      if (!this.network.isEnabled()) {
+        this.sendJson(res, 403, { error: "Удалённый доступ к этому ПК отключён (Host Mode выключен)." });
+        return;
+      }
+      if (!REMOTE_ALLOWED_PATHS.has(pathname)) {
+        this.sendJson(res, 403, { error: "Доступ к локальному интерфейсу и файлам хоста запрещён по сети." });
+        return;
+      }
+      const auth = req.headers.authorization;
+      const apiKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
+      if (!this.network.validateAuthHeader(auth, apiKey)) {
+        this.sendJson(res, 401, { error: "Неверный токен подключения SiMplE (Bearer token)." });
+        return;
+      }
+    }
+
     if (method === "GET" && pathname === "/health") {
       this.sendJson(res, 200, { ok: true, service: "SiMplE", engine: this.runner.getState() });
       return;
     }
 
+    // ---- Remote Peer Info Handshake (for Friend PC Remote GPU pairing) ----
+    if (method === "GET" && pathname === "/api/peer/info") {
+      const engine = this.runner.getState();
+      const hw = this.hardware.getActiveProfile();
+      this.sendJson(res, 200, {
+        hostName: os.hostname(),
+        gpuName: hw.gpuName,
+        vramGb: hw.vramGb,
+        ramGb: hw.ramGb,
+        engineStatus: engine.status,
+        activeModelId: engine.activeModelId ?? this.activeModelId,
+        activeModelName: engine.activeModelName ?? this.findModel().name
+      });
+      return;
+    }
+
+    // ---- Full App State ----
     if (method === "GET" && pathname === "/api/state") {
       const telemetry = await this.buildTelemetrySnapshot();
       this.sendJson(res, 200, {
@@ -325,6 +455,8 @@ export class SimpleServer {
         telemetry,
         logs: this.runner.getLogs(),
         downloads: this.downloader.listTasks(),
+        chats: this.chats.list(),
+        network: this.network.getConfig(),
         modelsDir: this.runner.getModelsDir(),
         runtimeDir: this.runner.getRuntimeDir(),
         workspaceDir: this.workspace.getRoot()
@@ -348,6 +480,146 @@ export class SimpleServer {
       req.on("close", () => {
         this.sseClients.delete(res);
       });
+      return;
+    }
+
+    // ---- Saved Chat Sessions ----
+    if (method === "GET" && pathname === "/api/chats") {
+      this.sendJson(res, 200, { chats: this.chats.list() });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/chats") {
+      const body = await this.readJson<Partial<SavedChatSession>>(req);
+      if (body.id) {
+        const saved = await this.chats.upsert({
+          id: body.id,
+          title: body.title ?? "Новый чат",
+          modelId: body.modelId ?? this.activeModelId,
+          createdAt: body.createdAt ?? Date.now(),
+          updatedAt: Date.now(),
+          messages: body.messages ?? []
+        });
+        this.sendJson(res, 200, { chat: saved, chats: this.chats.list() });
+      } else {
+        const created = await this.chats.create(body.title, body.modelId ?? this.activeModelId);
+        this.sendJson(res, 200, { chat: created, chats: this.chats.list() });
+      }
+      return;
+    }
+
+    const chatRenameMatch = /^\/api\/chats\/([^/]+)\/rename$/.exec(pathname);
+    if (method === "POST" && chatRenameMatch) {
+      const body = await this.readJson<{ title?: string }>(req);
+      const chat = await this.chats.rename(chatRenameMatch[1], body.title ?? "");
+      this.sendJson(res, 200, { chat, chats: this.chats.list() });
+      return;
+    }
+
+    const chatDelMatch = /^\/api\/chats\/([^/]+)$/.exec(pathname);
+    if (method === "DELETE" && chatDelMatch) {
+      await this.chats.remove(chatDelMatch[1]);
+      this.sendJson(res, 200, { ok: true, chats: this.chats.list() });
+      return;
+    }
+
+    // ---- Direct YouTube & Browser Endpoints ----
+    if (method === "GET" && pathname === "/api/youtube/search") {
+      const q = parsedUrl.searchParams.get("q") ?? "";
+      if (!q.trim()) {
+        this.sendJson(res, 400, { error: "Укажите поисковый запрос q" });
+        return;
+      }
+      const items = await searchYouTube(q.trim(), 8, this.fetchFn);
+      this.sendJson(res, 200, { query: q, items });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/youtube/watch") {
+      const u = parsedUrl.searchParams.get("url") ?? "";
+      if (!u.trim()) {
+        this.sendJson(res, 400, { error: "Укажите url или ID видео" });
+        return;
+      }
+      const info = await watchYouTubeVideo(u.trim(), this.fetchFn);
+      this.sendJson(res, 200, info);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/browser/open") {
+      const body = await this.readJson<{ url?: string }>(req);
+      if (!body.url) {
+        this.sendJson(res, 400, { error: "Укажите url" });
+        return;
+      }
+      const msg = openUrlInSystemBrowser(body.url);
+      this.sendJson(res, 200, { ok: true, message: msg });
+      return;
+    }
+
+    // ---- Network Share (Host Mode) & Connect Friend PC (Remote GPU Client) ----
+    if (method === "GET" && pathname === "/api/network/status") {
+      this.sendJson(res, 200, this.network.getConfig());
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/network/share") {
+      const body = await this.readJson<{ enabled?: boolean }>(req);
+      const cfg = await this.network.setEnabled(Boolean(body.enabled));
+      this.runner.log(
+        "info",
+        cfg.enabled
+          ? `Режим раздачи ИИ (Host Mode) ВКЛЮЧЁН на порту ${cfg.port}`
+          : "Режим раздачи ИИ (Host Mode) выключен"
+      );
+      this.sendJson(res, 200, cfg);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/network/rotate-token") {
+      const cfg = await this.network.rotateToken();
+      this.sendJson(res, 200, cfg);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/network/connect-peer") {
+      const body = await this.readJson<{ pairingCode?: string; token?: string; modelId?: string }>(req);
+      if (!body.pairingCode) {
+        this.sendJson(res, 400, { error: "Вставьте код подключения друга (simple://ip:11435#токен)" });
+        return;
+      }
+      const { baseUrl, token } = parsePairingInput(body.pairingCode, body.token);
+      const probeHeaders: Record<string, string> = {};
+      if (token) probeHeaders.Authorization = `Bearer ${token}`;
+
+      const probe = await this.fetchFn(`${baseUrl}/api/peer/info`, {
+        headers: probeHeaders,
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!probe.ok) {
+        const errText = await probe.text();
+        this.sendJson(res, probe.status, {
+          error: `Не удалось подключиться к ПК друга (${probe.status}): ${errText.slice(0, 200)}`
+        });
+        return;
+      }
+      const peerInfo = (await probe.json()) as {
+        hostName: string;
+        gpuName: string;
+        vramGb: number;
+        engineStatus: string;
+        activeModelId: string;
+        activeModelName: string;
+      };
+
+      const engine = await this.runner.connectRemotePeer({
+        baseUrl,
+        token,
+        peerName: `${peerInfo.hostName} (${peerInfo.gpuName})`,
+        modelId: body.modelId || peerInfo.activeModelId || "remote-model",
+        modelName: peerInfo.activeModelName || "Remote Model"
+      });
+      this.sendJson(res, 200, { engine, peerInfo });
       return;
     }
 
@@ -403,7 +675,7 @@ export class SimpleServer {
       return;
     }
 
-    // ---- Hugging Face File Browser & 1-Click Model Download ----
+    // ---- Hugging Face Browser & Model Downloads ----
     if (method === "GET" && pathname === "/api/hf/files") {
       const repo = parsedUrl.searchParams.get("repo") ?? "";
       if (!repo) {
@@ -601,7 +873,7 @@ export class SimpleServer {
 
     if (method === "POST" && pathname === "/api/workspace/approvals") {
       const body = await this.readJson<{
-        toolName: "write_file" | "run_command" | "delete_file";
+        toolName: "write_file" | "run_command" | "delete_file" | "open_browser";
         summary: string;
         args: Record<string, unknown>;
       }>(req);
@@ -654,11 +926,14 @@ export class SimpleServer {
 
     if (method === "POST" && pathname === "/v1/chat/completions") {
       const body = await this.readJson<Record<string, unknown>>(req);
+      // Remote clients must NEVER trigger host-side agent tools!
+      if (!this.isLoopback(req)) {
+        body.agent_mode = false;
+      }
       await this.handleOpenAIChat(body, res);
       return;
     }
 
-    // ---- Anthropic Compatible Messages API ----
     if (method === "POST" && pathname === "/v1/messages") {
       const body = await this.readJson<AnthropicRequest>(req);
       await this.handleAnthropicMessages(body, res);
@@ -673,6 +948,15 @@ export class SimpleServer {
     this.sendJson(res, 404, { error: `Маршрут не найден: ${method} ${pathname}` });
   }
 
+  private buildUpstreamHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const token = this.runner.getRemoteAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
   private async handleOpenAIChat(body: Record<string, unknown>, res: http.ServerResponse): Promise<void> {
     const engine = this.runner.getState();
     if (engine.status !== "running" || !engine.upstreamUrl) {
@@ -680,13 +964,15 @@ export class SimpleServer {
         error:
           engine.status === "starting"
             ? "Модель ещё загружается в память (llama-server запускается). Подождите несколько секунд."
-            : "Локальный движок не запущен. Скачайте llama-server и любую .gguf-модель прямо в Studio, затем нажмите «Запустить» (или подключите Ollama во вкладке API)."
+            : "Локальный движок не запущен. Запустите модель в Studio или подключитесь к ПК друга во вкладке «Сеть / API»."
       });
       return;
     }
 
     const stream = Boolean(body.stream);
     const agentMode = Boolean(body.agent_mode);
+    const fastMode = Boolean(body.fast_mode);
+    const lang = body.ui_lang === "en" ? "en" : "ru";
     const started = Date.now();
     this.runner.recordRequestStart();
 
@@ -697,29 +983,206 @@ export class SimpleServer {
       const lastUser = [...incomingMessages].reverse().find((m) => m.role === "user");
       const userPrompt = typeof lastUser?.content === "string" ? lastUser.content : "";
 
-      const upstreamBody: Record<string, unknown> = { ...body };
-      delete upstreamBody.agent_mode;
-      if (engine.mode === "upstream-proxy" && engine.activeModelId) {
-        upstreamBody.model = engine.activeModelId;
+      const baseBody: Record<string, unknown> = { ...body };
+      delete baseBody.agent_mode;
+      delete baseBody.fast_mode;
+      delete baseBody.ui_lang;
+
+      if ((engine.mode === "upstream-proxy" || engine.mode === "remote-peer") && engine.activeModelId) {
+        baseBody.model = engine.activeModelId;
       }
 
+      if (fastMode) {
+        baseBody.chat_template_kwargs = { enable_thinking: false };
+      }
+
+      let conversation = incomingMessages;
       if (agentMode) {
-        const tree = await this.workspace.listTree(2);
-        const sysPrompt = buildAgentSystemPrompt(tree);
+        const tree = await this.workspace.listTree(3);
+        const sysPrompt = buildAgentSystemPrompt(tree, this.workspace.getRoot(), lang);
         const hasSystem = incomingMessages.some((m) => m.role === "system");
-        upstreamBody.messages = hasSystem
+        conversation = hasSystem
           ? incomingMessages
           : [{ role: "system", content: sysPrompt }, ...incomingMessages];
-        if (!upstreamBody.tools) {
-          upstreamBody.tools = AGENT_TOOLS_OPENAI;
-          upstreamBody.tool_choice = "auto";
+        if (!baseBody.tools) {
+          baseBody.tools = AGENT_TOOLS_OPENAI;
+          baseBody.tool_choice = "auto";
         }
       }
 
+      const upstreamHeaders = this.buildUpstreamHeaders();
+
+      // Multi-step local agent loop: executes read-only tools (list_files, read_file, youtube_search,
+      // youtube_watch, web_fetch) on THIS PC even when the AI model itself runs on a friend's Remote GPU!
+      if (stream) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Access-Control-Allow-Origin": "*"
+        });
+
+        let tokenChunks = 0;
+        const maxAgentTurns = agentMode ? 3 : 1;
+
+        for (let turn = 0; turn < maxAgentTurns; turn++) {
+          const turnBody = { ...baseBody, messages: conversation, stream: true };
+          const upstreamRes = await this.fetchFn(`${engine.upstreamUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: upstreamHeaders,
+            body: JSON.stringify(turnBody)
+          });
+
+          if (!upstreamRes.ok || !upstreamRes.body) {
+            const errText = await upstreamRes.text().catch(() => "");
+            const errChunk = {
+              id: `err_${crypto.randomBytes(4).toString("hex")}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: String(baseBody.model ?? "local"),
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: `\n\n**Ошибка бэкенда (${upstreamRes.status}):** ${errText.slice(0, 300)}` },
+                  finish_reason: "stop"
+                }
+              ]
+            };
+            res.write(`data: ${JSON.stringify(errChunk)}\n\n`);
+            break;
+          }
+
+          let fullText = "";
+          const toolCallAcc = new Map<number, { id: string; name: string; arguments: string }>();
+          const decoder = new TextDecoder("utf-8");
+          let sseBuf = "";
+
+          const reader = upstreamRes.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            sseBuf += decoder.decode(value, { stream: true });
+            const lines = sseBuf.split("\n");
+            sseBuf = lines.pop() ?? "";
+
+            for (const rawLine of lines) {
+              const trimmed = rawLine.trim();
+              if (!trimmed || trimmed === "data: [DONE]") continue;
+              if (trimmed.startsWith("data:")) {
+                tokenChunks += 1;
+                const jsonStr = trimmed.slice(5).trim();
+                try {
+                  const parsed = JSON.parse(jsonStr) as {
+                    choices?: Array<{
+                      delta?: {
+                        content?: string;
+                        tool_calls?: Array<{
+                          index?: number;
+                          id?: string;
+                          function?: { name?: string; arguments?: string };
+                        }>;
+                      };
+                    }>;
+                  };
+                  const delta = parsed.choices?.[0]?.delta;
+                  if (typeof delta?.content === "string") fullText += delta.content;
+                  if (Array.isArray(delta?.tool_calls)) {
+                    for (const tc of delta.tool_calls) {
+                      const idx = tc.index ?? 0;
+                      const prev = toolCallAcc.get(idx) ?? {
+                        id: tc.id || `call_${crypto.randomBytes(4).toString("hex")}`,
+                        name: "",
+                        arguments: ""
+                      };
+                      if (tc.id) prev.id = tc.id;
+                      if (tc.function?.name) prev.name += tc.function.name;
+                      if (tc.function?.arguments) prev.arguments += tc.function.arguments;
+                      toolCallAcc.set(idx, prev);
+                    }
+                  }
+                } catch {
+                  // pass through
+                }
+              }
+              res.write(`${rawLine}\n\n`);
+            }
+          }
+
+          if (!agentMode) break;
+
+          const { readOnly, mutating } = splitToolCalls(Array.from(toolCallAcc.values()));
+
+          // Execute safe read-only tools locally and continue loop so the remote/local AI sees the real result!
+          if (readOnly.length > 0 && turn < maxAgentTurns - 1) {
+            const assistantToolMsg = {
+              role: "assistant",
+              content: fullText || null,
+              tool_calls: readOnly.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.name, arguments: JSON.stringify(tc.args) }
+              }))
+            };
+            conversation = [...conversation, assistantToolMsg];
+
+            for (const call of readOnly) {
+              try {
+                const resTool = await this.executeReadOnlyTool(call);
+                conversation.push({
+                  role: "tool",
+                  tool_call_id: call.id,
+                  content: resTool.output
+                });
+                res.write(
+                  `data: ${JSON.stringify({
+                    choices: [{ index: 0, delta: {}, finish_reason: null }],
+                    simple_tool_event: { tool: call.name, summary: resTool.summary, ok: true },
+                    simple_youtube_embed: resTool.youtubeEmbedUrl
+                  })}\n\n`
+                );
+              } catch (toolErr) {
+                const msg = (toolErr as Error).message;
+                conversation.push({
+                  role: "tool",
+                  tool_call_id: call.id,
+                  content: `ERROR: ${msg}`
+                });
+                res.write(
+                  `data: ${JSON.stringify({
+                    choices: [{ index: 0, delta: {}, finish_reason: null }],
+                    simple_tool_event: { tool: call.name, summary: `Ошибка: ${msg}`, ok: false }
+                  })}\n\n`
+                );
+              }
+            }
+            continue;
+          }
+
+          const allMutating =
+            mutating.length > 0 ? mutating : extractFallbackActions(fullText, userPrompt);
+          for (const act of allMutating) {
+            const approval = this.workspace.createApproval(act.toolName, act.summary, act.args);
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [{ index: 0, delta: {}, finish_reason: null }],
+                simple_approval: approval
+              })}\n\n`
+            );
+          }
+          break;
+        }
+
+        res.write("data: [DONE]\n\n");
+        res.end();
+        const sec = Math.max(0.1, (Date.now() - started) / 1000);
+        this.runner.recordRequestEnd(tokenChunks / sec);
+        return;
+      }
+
+      // Non-streaming OpenAI request
       const upstreamRes = await this.fetchFn(`${engine.upstreamUrl}/v1/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(upstreamBody)
+        headers: upstreamHeaders,
+        body: JSON.stringify({ ...baseBody, messages: conversation, stream: false })
       });
 
       if (!upstreamRes.ok) {
@@ -728,92 +1191,6 @@ export class SimpleServer {
           error: `Бэкенд вернул ошибку (${upstreamRes.status}): ${errText.slice(0, 400)}`
         });
         this.runner.recordRequestEnd();
-        return;
-      }
-
-      if (stream && upstreamRes.body) {
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache",
-          "Access-Control-Allow-Origin": "*"
-        });
-
-        let tokenChunks = 0;
-        let fullText = "";
-        const toolCallAcc = new Map<number, { name: string; arguments: string }>();
-        const decoder = new TextDecoder("utf-8");
-        let sseBuf = "";
-
-        const reader = upstreamRes.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          sseBuf += decoder.decode(value, { stream: true });
-          const lines = sseBuf.split("\n");
-          sseBuf = lines.pop() ?? "";
-
-          for (const rawLine of lines) {
-            const trimmed = rawLine.trim();
-            if (!trimmed) continue;
-            if (trimmed === "data: [DONE]") continue;
-            if (trimmed.startsWith("data:")) {
-              tokenChunks += 1;
-              const jsonStr = trimmed.slice(5).trim();
-              try {
-                const parsed = JSON.parse(jsonStr) as {
-                  choices?: Array<{
-                    delta?: {
-                      content?: string;
-                      tool_calls?: Array<{ index?: number; function?: { name?: string; arguments?: string } }>;
-                    };
-                  }>;
-                };
-                const delta = parsed.choices?.[0]?.delta;
-                if (typeof delta?.content === "string") {
-                  fullText += delta.content;
-                }
-                if (Array.isArray(delta?.tool_calls)) {
-                  for (const tc of delta.tool_calls) {
-                    const idx = tc.index ?? 0;
-                    const prev = toolCallAcc.get(idx) ?? { name: "", arguments: "" };
-                    if (tc.function?.name) prev.name += tc.function.name;
-                    if (tc.function?.arguments) prev.arguments += tc.function.arguments;
-                    toolCallAcc.set(idx, prev);
-                  }
-                }
-              } catch {
-                // pass through raw SSE line
-              }
-            }
-            res.write(`${rawLine}\n\n`);
-          }
-        }
-
-        // If agent mode is active, extract any real tool_calls or <write_file>/HTML outputs into confirmation cards!
-        if (agentMode) {
-          const extracted = extractAgentActions({
-            toolCalls: Array.from(toolCallAcc.values()),
-            fullText,
-            userPrompt
-          });
-          for (const act of extracted) {
-            const approval = this.workspace.createApproval(act.toolName, act.summary, act.args);
-            const syntheticChunk = {
-              id: `chatcmpl_${crypto.randomBytes(6).toString("hex")}`,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              model: String(upstreamBody.model ?? engine.activeModelId ?? "local"),
-              choices: [{ index: 0, delta: {}, finish_reason: null }],
-              simple_approval: approval
-            };
-            res.write(`data: ${JSON.stringify(syntheticChunk)}\n\n`);
-          }
-        }
-
-        res.write("data: [DONE]\n\n");
-        res.end();
-        const sec = Math.max(0.1, (Date.now() - started) / 1000);
-        this.runner.recordRequestEnd(tokenChunks / sec);
         return;
       }
 
@@ -827,17 +1204,21 @@ export class SimpleServer {
           {}) as Record<string, unknown>;
         const fullText = typeof choiceMsg.content === "string" ? choiceMsg.content : "";
         const rawTcs = Array.isArray(choiceMsg.tool_calls)
-          ? (choiceMsg.tool_calls as Array<{ function?: { name?: string; arguments?: string } }>).map((tc) => ({
-              name: tc.function?.name ?? "",
-              arguments: tc.function?.arguments ?? "{}"
-            }))
+          ? (choiceMsg.tool_calls as Array<{ id?: string; function?: { name?: string; arguments?: string } }>).map(
+              (tc, i) => ({
+                id: tc.id ?? `call_${i}`,
+                name: tc.function?.name ?? "",
+                arguments: tc.function?.arguments ?? "{}"
+              })
+            )
           : [];
-        const extracted = extractAgentActions({ toolCalls: rawTcs, fullText, userPrompt });
-        if (extracted.length > 0) {
+        const { mutating } = splitToolCalls(rawTcs);
+        const actions = mutating.length > 0 ? mutating : extractFallbackActions(fullText, userPrompt);
+        if (actions.length > 0) {
           json.simple_approval = this.workspace.createApproval(
-            extracted[0].toolName,
-            extracted[0].summary,
-            extracted[0].args
+            actions[0].toolName,
+            actions[0].summary,
+            actions[0].args
           );
         }
       }
@@ -857,7 +1238,7 @@ export class SimpleServer {
         error: {
           type: "overloaded_error",
           message:
-            "SiMplE local engine is not running. Install llama-server and download/start a model in SiMplE Studio."
+            "SiMplE local engine is not running. Start a local model or connect a Remote GPU peer in SiMplE Studio."
         }
       });
       return;
@@ -865,7 +1246,7 @@ export class SimpleServer {
 
     const fallbackModel = engine.activeModelId ?? this.activeModelId;
     const openaiReq = anthropicToOpenAI(body, fallbackModel);
-    if (engine.mode === "upstream-proxy" && engine.activeModelId) {
+    if ((engine.mode === "upstream-proxy" || engine.mode === "remote-peer") && engine.activeModelId) {
       openaiReq.model = engine.activeModelId;
     }
     const stream = Boolean(body.stream);
@@ -875,7 +1256,7 @@ export class SimpleServer {
     try {
       const upstreamRes = await this.fetchFn(`${engine.upstreamUrl}/v1/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: this.buildUpstreamHeaders(),
         body: JSON.stringify({ ...openaiReq, stream: false })
       });
 

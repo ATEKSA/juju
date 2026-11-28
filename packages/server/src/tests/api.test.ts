@@ -134,6 +134,82 @@ test("SimpleServer rejects chat with 503 when stopped, then proxies live OpenAI/
   }
 });
 
+test("Saved chats persist to disk and Remote Host Mode enforces Bearer token + blocks remote file access", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-v02-test-"));
+  const srv = new SimpleServer({ rootDir: tmpDir, port: 11435, host: "127.0.0.1" });
+  await srv.init();
+
+  try {
+    // 1. Saved chats CRUD
+    const savedRes = await srv.inject({
+      method: "POST",
+      url: "/api/chats",
+      headers: { "Content-Type": "application/json" },
+      body: {
+        title: "Test Project Chat",
+        modelId: "qwen3-4b-q4",
+        messages: [{ id: "m1", role: "user", content: "Hello!", createdAt: Date.now() }]
+      }
+    });
+    assert.equal(savedRes.status, 200);
+    const chatId = savedRes.json<{ chat: { id: string } }>().chat.id;
+
+    const listRes = await srv.inject({ method: "GET", url: "/api/chats" });
+    assert.equal(listRes.json<{ chats: unknown[] }>().chats.length, 1);
+
+    const delRes = await srv.inject({ method: "DELETE", url: `/api/chats/${chatId}` });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json<{ chats: unknown[] }>().chats.length, 0);
+
+    // 2. Remote Host Mode security boundary
+    const blockedOff = await srv.inject({
+      method: "GET",
+      url: "/api/peer/info",
+      remoteAddress: "192.168.1.55"
+    });
+    assert.equal(blockedOff.status, 403);
+
+    const enabledRes = await srv.inject({
+      method: "POST",
+      url: "/api/network/share",
+      headers: { "Content-Type": "application/json" },
+      body: { enabled: true }
+    });
+    const token = enabledRes.json<{ token: string }>().token;
+    assert.ok(token.startsWith("smpl_"));
+
+    // Wrong token -> 401
+    const badAuth = await srv.inject({
+      method: "GET",
+      url: "/api/peer/info",
+      remoteAddress: "192.168.1.55",
+      headers: { Authorization: "Bearer wrong" }
+    });
+    assert.equal(badAuth.status, 401);
+
+    // Valid token on /api/peer/info -> 200
+    const okPeer = await srv.inject({
+      method: "GET",
+      url: "/api/peer/info",
+      remoteAddress: "192.168.1.55",
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(okPeer.status, 200);
+
+    // Valid token trying to read HOST's local workspace files -> ALWAYS 403!
+    const blockedFiles = await srv.inject({
+      method: "GET",
+      url: "/api/workspace/file?path=index.html",
+      remoteAddress: "192.168.1.55",
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(blockedFiles.status, 403);
+  } finally {
+    await srv.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("LlamaRunner recursively discovers nested custom/LM-Studio GGUFs, sums split shards, and skips mmproj", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-lmstudio-test-"));
   const customModels = path.join(tmpDir, "lmstudio-fake-models");

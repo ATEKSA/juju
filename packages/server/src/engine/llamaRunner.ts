@@ -36,6 +36,7 @@ export class LlamaRunner {
   private customDirsFile: string;
   private customDirs: string[] = [];
   private activePlan: TierPlan | null = null;
+  private remoteAuthToken: string | null = null;
 
   constructor(private rootDir: string) {
     this.localModelsDir = path.join(rootDir, "models");
@@ -50,6 +51,7 @@ export class LlamaRunner {
       activeModelName: null,
       activeModelPath: null,
       upstreamUrl: null,
+      remotePeerName: null,
       pid: null,
       startedAt: null,
       lastError: null,
@@ -59,6 +61,10 @@ export class LlamaRunner {
       lastTokPerSec: 0,
       lastPrefillTokPerSec: 0
     };
+  }
+
+  getRemoteAuthToken(): string | null {
+    return this.remoteAuthToken;
   }
 
   async init(): Promise<void> {
@@ -488,6 +494,7 @@ export class LlamaRunner {
 
   async connectUpstream(upstreamUrl: string, modelName = "External Local Model"): Promise<EngineRuntimeState> {
     await this.stop();
+    this.remoteAuthToken = null;
     const cleaned = upstreamUrl.replace(/\/+$/, "");
     this.state = {
       ...this.state,
@@ -497,12 +504,41 @@ export class LlamaRunner {
       activeModelName: modelName,
       activeModelPath: null,
       upstreamUrl: cleaned,
+      remotePeerName: null,
       pid: null,
       startedAt: Date.now(),
       lastError: null,
       lastCommand: `proxy -> ${cleaned}`
     };
     this.log("info", `Подключён внешний OpenAI-совместимый бэкенд: ${cleaned}`);
+    return this.getState();
+  }
+
+  async connectRemotePeer(params: {
+    baseUrl: string;
+    token: string;
+    peerName: string;
+    modelId: string;
+    modelName: string;
+  }): Promise<EngineRuntimeState> {
+    await this.stop();
+    this.remoteAuthToken = params.token || null;
+    const cleaned = params.baseUrl.replace(/\/+$/, "");
+    this.state = {
+      ...this.state,
+      status: "running",
+      mode: "remote-peer",
+      activeModelId: params.modelId,
+      activeModelName: `${params.modelName} @ ${params.peerName}`,
+      activeModelPath: null,
+      upstreamUrl: cleaned,
+      remotePeerName: params.peerName,
+      pid: null,
+      startedAt: Date.now(),
+      lastError: null,
+      lastCommand: `remote-peer -> ${cleaned}`
+    };
+    this.log("info", `Подключён удалённый ПК (Remote GPU): ${params.peerName} (${cleaned})`);
     return this.getState();
   }
 

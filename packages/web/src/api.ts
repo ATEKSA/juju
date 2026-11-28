@@ -4,8 +4,10 @@ import type {
   GgufInspectionResult,
   HardwareProfile,
   ModelSpec,
+  NetworkShareConfig,
   PendingToolApproval,
   PlanOptions,
+  SavedChatSession,
   TelemetrySnapshot,
   TierPlan,
   WorkspaceNode
@@ -16,6 +18,16 @@ export interface ModelDirEntry {
   source: "SiMplE" | "LM Studio" | "Пользовательская";
   exists: boolean;
   removable: boolean;
+}
+
+export interface YouTubeSearchItem {
+  videoId: string;
+  title: string;
+  channel: string;
+  duration: string;
+  views: string;
+  url: string;
+  embedUrl: string;
 }
 
 export interface AppStateResponse {
@@ -33,6 +45,8 @@ export interface AppStateResponse {
   telemetry: TelemetrySnapshot;
   logs: Array<{ t: number; level: string; message: string }>;
   downloads: DownloadTaskState[];
+  chats: SavedChatSession[];
+  network: NetworkShareConfig;
   modelsDir: string;
   runtimeDir: string;
   workspaceDir: string;
@@ -151,7 +165,60 @@ export const api = {
   stopEngine: () =>
     reqJson<{ engine: EngineRuntimeState }>("/api/engine/stop", { method: "POST" }),
 
+  // Saved Chats
+  listChats: () => reqJson<{ chats: SavedChatSession[] }>("/api/chats"),
+
+  saveChat: (session: Partial<SavedChatSession>) =>
+    reqJson<{ chat: SavedChatSession; chats: SavedChatSession[] }>("/api/chats", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(session)
+    }),
+
+  deleteChat: (id: string) =>
+    reqJson<{ ok: boolean; chats: SavedChatSession[] }>(`/api/chats/${id}`, { method: "DELETE" }),
+
+  // YouTube & Browser
+  youtubeSearch: (q: string) =>
+    reqJson<{ query: string; items: YouTubeSearchItem[] }>(`/api/youtube/search?q=${encodeURIComponent(q)}`),
+
+  openBrowser: (url: string) =>
+    reqJson<{ ok: boolean; message: string }>("/api/browser/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url })
+    }),
+
+  // Network Share & Remote Friend PC
+  setNetworkShare: (enabled: boolean) =>
+    reqJson<NetworkShareConfig>("/api/network/share", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled })
+    }),
+
+  rotateNetworkToken: () =>
+    reqJson<NetworkShareConfig>("/api/network/rotate-token", { method: "POST" }),
+
+  connectPeer: (pairingCode: string, token?: string) =>
+    reqJson<{
+      engine: EngineRuntimeState;
+      peerInfo: { hostName: string; gpuName: string; vramGb: number; activeModelName: string };
+    }>("/api/network/connect-peer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairingCode, token })
+    }),
+
+  // Workspace
   getWorkspaceTree: () => reqJson<{ root: string; tree: WorkspaceNode[] }>("/api/workspace/tree"),
+
+  setWorkspaceRoot: (dirPath: string) =>
+    reqJson<{ root: string; tree: WorkspaceNode[] }>("/api/workspace/root", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: dirPath })
+    }),
 
   readWorkspaceFile: (filePath: string) =>
     reqJson<{ path: string; content: string; size: number }>(
@@ -178,7 +245,15 @@ export async function streamChatCompletion(params: {
   model: string;
   messages: Array<{ role: "user" | "assistant" | "system"; content: string }>;
   agentMode: boolean;
-  onDelta: (delta: { content?: string; thinking?: string; approval?: PendingToolApproval }) => void;
+  fastMode: boolean;
+  uiLang: "ru" | "en";
+  onDelta: (delta: {
+    content?: string;
+    thinking?: string;
+    approval?: PendingToolApproval;
+    toolEvent?: { tool: string; summary: string; ok: boolean };
+    youtubeEmbedUrl?: string;
+  }) => void;
 }): Promise<void> {
   const res = await fetch("/v1/chat/completions", {
     method: "POST",
@@ -187,12 +262,14 @@ export async function streamChatCompletion(params: {
       model: params.model,
       messages: params.messages,
       stream: true,
-      agent_mode: params.agentMode
+      agent_mode: params.agentMode,
+      fast_mode: params.fastMode,
+      ui_lang: params.uiLang
     })
   });
 
   if (!res.ok || !res.body) {
-    let msg = `Ошибка API (${res.status})`;
+    let msg = `API error (${res.status})`;
     try {
       const errJson = (await res.json()) as { error?: string };
       if (errJson.error) msg = errJson.error;
@@ -222,13 +299,23 @@ export async function streamChatCompletion(params: {
         const parsed = JSON.parse(dataStr) as {
           choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
           simple_approval?: PendingToolApproval;
+          simple_tool_event?: { tool: string; summary: string; ok: boolean };
+          simple_youtube_embed?: string;
         };
         const delta = parsed.choices?.[0]?.delta;
-        if (delta?.content || delta?.reasoning_content || parsed.simple_approval) {
+        if (
+          delta?.content ||
+          delta?.reasoning_content ||
+          parsed.simple_approval ||
+          parsed.simple_tool_event ||
+          parsed.simple_youtube_embed
+        ) {
           params.onDelta({
             content: delta?.content,
             thinking: delta?.reasoning_content,
-            approval: parsed.simple_approval
+            approval: parsed.simple_approval,
+            toolEvent: parsed.simple_tool_event,
+            youtubeEmbedUrl: parsed.simple_youtube_embed
           });
         }
       } catch {

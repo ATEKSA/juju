@@ -370,16 +370,25 @@ export function TierVisualizer({
 
             <div className="field">
               <label>
-                <span>Flash Attention (-fa)</span>
-                <span className="mono">{options.flashAttn ? "ON" : "OFF"}</span>
+                <span>Flash Attention + Turbo (-np 1 --cache-reuse)</span>
+                <span className="mono">{options.turboMode ? "TURBO" : "STD"}</span>
               </label>
-              <button
-                type="button"
-                className={`btn sm ${options.flashAttn ? "primary" : ""}`}
-                onClick={() => onOptionsChange({ flashAttn: !options.flashAttn })}
-              >
-                {options.flashAttn ? "Включён (рекомендуется)" : "Выключен"}
-              </button>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className={`btn sm ${options.flashAttn ? "primary" : ""}`}
+                  onClick={() => onOptionsChange({ flashAttn: !options.flashAttn })}
+                >
+                  FA: {options.flashAttn ? "ON" : "OFF"}
+                </button>
+                <button
+                  type="button"
+                  className={`btn sm ${options.turboMode ? "primary" : ""}`}
+                  onClick={() => onOptionsChange({ turboMode: !options.turboMode })}
+                >
+                  <Zap size={12} /> Turbo: {options.turboMode ? "ON" : "OFF"}
+                </button>
+              </div>
             </div>
 
             <div className="field">

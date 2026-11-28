@@ -19,8 +19,10 @@ import {
   type ModelSpec
 } from "@simple/shared";
 import { api, type HfRepoFile, type ModelDirEntry } from "../api";
+import { tr, type Lang } from "../i18n";
 
 interface Props {
+  lang: Lang;
   hardware: HardwareProfile;
   detectedHardware: HardwareProfile;
   presets: HardwareProfile[];
@@ -38,6 +40,7 @@ interface Props {
 }
 
 export function ModelsView({
+  lang,
   hardware,
   detectedHardware,
   presets,
@@ -60,6 +63,8 @@ export function ModelsView({
   const [scanning, setScanning] = useState(false);
   const [newDirPath, setNewDirPath] = useState("");
   const [dirErr, setDirErr] = useState<string | null>(null);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [category, setCategory] = useState<"all" | "downloaded" | "fast" | "coding" | "moe">("all");
 
   const [hfRepoInput, setHfRepoInput] = useState("unsloth/Qwen3-4B-GGUF");
   const [hfFiles, setHfFiles] = useState<HfRepoFile[]>([]);
@@ -124,19 +129,34 @@ export function ModelsView({
     }
   };
 
+  const filteredModels = models.filter((m) => {
+    if (category === "downloaded" && !m.localPath) return false;
+    if (category === "fast" && m.fileSizeGb > 5.2) return false;
+    if (category === "coding" && !/coder|qwen3|inkling|gpt-oss/i.test(`${m.name} ${m.notes}`)) return false;
+    if (category === "moe" && !m.isMoE) return false;
+    if (searchTerm.trim()) {
+      const q = searchTerm.toLowerCase();
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.family.toLowerCase().includes(q) ||
+        m.provider.toLowerCase().includes(q) ||
+        m.notes.toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
   return (
     <div className="page-scroll">
       <div className="page-inner">
         <div className="page-header">
           <div>
-            <h1 className="page-title">Модели, загрузчик Hugging Face и движок</h1>
-            <p className="page-desc">
-              Скачивай готовые <span className="mono">.gguf</span> прямо в Studio, устанавливай <span className="mono">llama-server</span> одной кнопкой или инспектируй локальные веса.
-            </p>
+            <h1 className="page-title">{tr(lang, "modelsTitle")}</h1>
+            <p className="page-desc">{tr(lang, "modelsDesc")}</p>
           </div>
           <button type="button" className="btn" onClick={() => void handleScan()} disabled={scanning}>
             <FolderSearch size={14} />
-            {scanning ? "Сканирую..." : "Сканировать SiMplE + LM Studio"}
+            {scanning ? tr(lang, "scanning") : tr(lang, "scanFolders")}
           </button>
         </div>
 
@@ -244,21 +264,50 @@ export function ModelsView({
           </div>
         </div>
 
+        {/* Model Filter & Search Bar */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 220 }}
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            placeholder={tr(lang, "searchModels")}
+          />
+          {(
+            [
+              ["all", tr(lang, "filterAll")],
+              ["downloaded", tr(lang, "filterDownloaded")],
+              ["fast", tr(lang, "filterFast")],
+              ["coding", tr(lang, "filterCoding")],
+              ["moe", tr(lang, "filterMoe")]
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`btn sm ${category === id ? "primary" : ""}`}
+              onClick={() => setCategory(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         {/* Model Compatibility Matrix with 1-Click Download & Launch */}
         <div className="panel" style={{ padding: 0, overflowX: "auto" }}>
           <table className="data-table">
             <thead>
               <tr>
-                <th>Модель</th>
-                <th>Параметры</th>
-                <th>Размер / Квант</th>
-                <th>Вердикт под твой ПК</th>
-                <th>Скорость</th>
-                <th style={{ textAlign: "right" }}>Действие</th>
+                <th>{lang === "en" ? "Model" : "Модель"}</th>
+                <th>{lang === "en" ? "Params" : "Параметры"}</th>
+                <th>{lang === "en" ? "Size / Quant" : "Размер / Квант"}</th>
+                <th>{lang === "en" ? "Hardware Fit" : "Вердикт под твой ПК"}</th>
+                <th>{lang === "en" ? "Speed" : "Скорость"}</th>
+                <th style={{ textAlign: "right" }}>{lang === "en" ? "Action" : "Действие"}</th>
               </tr>
             </thead>
             <tbody>
-              {models.map((m) => {
+              {filteredModels.map((m) => {
                 const plan = planModelTiers(m, hardware);
                 const isSelected = m.id === activeModelId;
                 const isDownloaded = Boolean(m.localPath);

@@ -11,14 +11,15 @@ import type {
 export const DEFAULT_PLAN_OPTIONS: PlanOptions = {
   ctxSize: 32768,
   kvQuant: "q8_0",
-  vramReserveGb: 1.1,
-  ramReserveGb: 6.5,
+  vramReserveGb: 1.0,
+  ramReserveGb: 6.0,
   hotExpertLayersOverride: "auto",
   useSpeculative: false,
   mmapPolicy: "auto",
   flashAttn: true,
+  turboMode: true,
   batchSize: 2048,
-  ubatchSize: 512,
+  ubatchSize: 1024,
   host: "127.0.0.1",
   port: 11436
 };
@@ -357,8 +358,12 @@ export function planModelTiers(
   const prefillThreads = Math.max(decodeThreads, Math.min(hardware.cpuThreads, hardware.cpuCores + 4));
   args.push("-t", String(decodeThreads), "-tb", String(prefillThreads));
 
-  // Chunked prefill batch sizing
+  // Chunked prefill batch sizing & Turbo speed optimizations (single slot + prompt cache reuse)
   args.push("-b", String(options.batchSize), "-ub", String(options.ubatchSize));
+
+  if (options.turboMode) {
+    args.push("-np", "1", "--cache-reuse", "256", "--cont-batching");
+  }
 
   if (options.mmapPolicy === "off") {
     args.push("--load-mode", "none");
