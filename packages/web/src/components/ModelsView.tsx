@@ -308,7 +308,7 @@ export function ModelsView({
             </thead>
             <tbody>
               {filteredModels.map((m) => {
-                const plan = planModelTiers(m, hardware);
+                const plan = planModelTiers(m, hardware, { lang });
                 const isSelected = m.id === activeModelId;
                 const isDownloaded = Boolean(m.localPath);
                 return (

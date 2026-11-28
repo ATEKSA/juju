@@ -137,7 +137,11 @@ export class SimpleServer {
   getCurrentPlan(modelId?: string, overrides?: Partial<PlanOptions>) {
     const model = this.findModel(modelId);
     const hw = this.hardware.getActiveProfile();
-    return planModelTiers(model, hw, { ...this.activePlanOptions, ...overrides });
+    return planModelTiers(model, hw, {
+      rpcNodes: this.runner.getClusterNodes(),
+      ...this.activePlanOptions,
+      ...overrides
+    });
   }
 
   async start(): Promise<{ port: number; host: string }> {
@@ -457,6 +461,10 @@ export class SimpleServer {
         downloads: this.downloader.listTasks(),
         chats: this.chats.list(),
         network: this.network.getConfig(),
+        cluster: {
+          nodes: this.runner.getClusterNodes(),
+          worker: this.runner.getRpcWorkerStatus()
+        },
         modelsDir: this.runner.getModelsDir(),
         runtimeDir: this.runner.getRuntimeDir(),
         workspaceDir: this.workspace.getRoot()
@@ -807,13 +815,63 @@ export class SimpleServer {
       return;
     }
 
-    if (method === "POST" && pathname === "/api/engine/connect") {
-      const body = await this.readJson<{ upstreamUrl?: string; modelName?: string }>(req);
-      if (!body.upstreamUrl) {
-        this.sendJson(res, 400, { error: "Укажите upstreamUrl (например http://127.0.0.1:11434)" });
+    // ---- Multi-PC RPC Cluster (combine VRAM + RAM across PCs) ----
+    if (method === "POST" && pathname === "/api/cluster/nodes") {
+      const body = await this.readJson<{
+        id?: string;
+        name?: string;
+        address?: string;
+        vramGb?: number;
+        ramGb?: number;
+        enabled?: boolean;
+      }>(req);
+      if (!body.address?.trim()) {
+        this.sendJson(res, 400, { error: "Укажите адрес RPC-узла (например 192.168.1.50:50052)" });
         return;
       }
-      const state = await this.runner.connectUpstream(body.upstreamUrl, body.modelName || "Local Upstream");
+      const nodes = await this.runner.saveClusterNode({
+        id: body.id || `rpc_${crypto.randomBytes(4).toString("hex")}`,
+        name: body.name?.trim() || body.address.trim(),
+        address: body.address.trim(),
+        vramGb: Number(body.vramGb) || 8,
+        ramGb: Number(body.ramGb) || 32,
+        enabled: body.enabled ?? true
+      });
+      this.sendJson(res, 200, { nodes, plan: this.getCurrentPlan() });
+      return;
+    }
+
+    const clusterDelMatch = /^\/api\/cluster\/nodes\/([^/]+)$/.exec(pathname);
+    if (method === "DELETE" && clusterDelMatch) {
+      const nodes = await this.runner.removeClusterNode(clusterDelMatch[1]);
+      this.sendJson(res, 200, { nodes, plan: this.getCurrentPlan() });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/cluster/worker/start") {
+      const body = await this.readJson<{ port?: number }>(req);
+      const worker = await this.runner.startRpcWorker(body.port ?? 50052);
+      this.sendJson(res, 200, { worker });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/cluster/worker/stop") {
+      const worker = await this.runner.stopRpcWorker();
+      this.sendJson(res, 200, { worker });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/engine/connect") {
+      const body = await this.readJson<{ upstreamUrl?: string; modelName?: string; apiKey?: string }>(req);
+      if (!body.upstreamUrl) {
+        this.sendJson(res, 400, { error: "Укажите upstreamUrl (например http://127.0.0.1:11434 или https://api.deepseek.com)" });
+        return;
+      }
+      const state = await this.runner.connectUpstream(
+        body.upstreamUrl,
+        body.modelName || "External Model",
+        body.apiKey
+      );
       this.sendJson(res, 200, { engine: state });
       return;
     }

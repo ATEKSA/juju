@@ -18,6 +18,9 @@ export const DEFAULT_PLAN_OPTIONS: PlanOptions = {
   mmapPolicy: "auto",
   flashAttn: true,
   turboMode: true,
+  extremeStream: false,
+  rpcNodes: [],
+  lang: "ru",
   batchSize: 2048,
   ubatchSize: 1024,
   host: "127.0.0.1",
@@ -35,10 +38,6 @@ function kvQuantMultiplier(kvQuant: KvQuant): number {
   }
 }
 
-/**
- * Generates a compact regex matching layer indices [startLayer .. totalLayers - 1]
- * for llama-server --override-tensor (-ot) flags.
- */
 export function buildLayerRangeRegex(startLayer: number, totalLayers: number): string {
   if (startLayer <= 0) return "\\d+";
   if (startLayer >= totalLayers) return "(?!)";
@@ -47,7 +46,6 @@ export function buildLayerRangeRegex(startLayer: number, totalLayers: number): s
   if (indices.length <= 14) {
     return `(${indices.join("|")})`;
   }
-  // Compact tens grouping for readability
   const groups: string[] = [];
   let i = startLayer;
   while (i < totalLayers) {
@@ -77,13 +75,9 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
-/**
- * Computes the complete 4-tier (VRAM -> RAM -> NVMe SSD + Speculative) MoE allocation plan,
- * physics-based throughput estimate, fit verdict, and ready-to-run llama-server launch arguments.
- */
 export function planModelTiers(
   model: ModelSpec,
-  hardware: HardwareProfile,
+  baseHardware: HardwareProfile,
   partialOptions?: Partial<PlanOptions>
 ): TierPlan {
   const cleanedOptions: Partial<PlanOptions> = {};
@@ -106,19 +100,43 @@ export function planModelTiers(
     )
   };
 
-  // Clamp context to model maximum
-  const ctxSize = Math.max(2048, Math.min(model.maxCtx, options.ctxSize));
-  options.ctxSize = ctxSize;
+  const en = options.lang === "en";
+  const extreme = Boolean(options.extremeStream);
 
-  // 1. Compute KV Cache size in GB
-  // DeepSeek CED/MLA native compressed KV scales modestly with kvQuant
-  const kvMult = model.kvCompression === "ced" ? Math.min(1, kvQuantMultiplier(options.kvQuant) + 0.35) : kvQuantMultiplier(options.kvQuant);
+  // Merge active Multi-PC RPC Cluster nodes into effective hardware pool!
+  const activeRpcNodes = (options.rpcNodes ?? []).filter((n) => n.enabled && n.address.trim().length > 0);
+  const extraVram = activeRpcNodes.reduce((acc, n) => acc + Math.max(0, n.vramGb), 0);
+  const extraRam = activeRpcNodes.reduce((acc, n) => acc + Math.max(0, n.ramGb), 0);
+
+  const hardware: HardwareProfile =
+    activeRpcNodes.length > 0
+      ? {
+          ...baseHardware,
+          name: `${baseHardware.name} + ${activeRpcNodes.length} RPC`,
+          vramGb: round1(baseHardware.vramGb + extraVram),
+          ramGb: round1(baseHardware.ramGb + extraRam)
+        }
+      : baseHardware;
+
+  const effectiveKvQuant: KvQuant = extreme ? "q4_0" : options.kvQuant;
+  const ctxSize = Math.max(2048, Math.min(model.maxCtx, extreme ? Math.min(options.ctxSize, 16384) : options.ctxSize));
+  options.ctxSize = ctxSize;
+  options.kvQuant = effectiveKvQuant;
+
+  const vramReserveGb = extreme ? Math.min(options.vramReserveGb, 0.55) : options.vramReserveGb;
+  const ramReserveGb = extreme ? Math.min(options.ramReserveGb, 4.2) : options.ramReserveGb;
+
+  // 1. KV Cache
+  const kvMult =
+    model.kvCompression === "ced"
+      ? Math.min(1, kvQuantMultiplier(effectiveKvQuant) + 0.35)
+      : kvQuantMultiplier(effectiveKvQuant);
   const kvCacheGb = round2((model.kvBytesPerTokenBase * ctxSize * kvMult) / 1e9);
 
-  // 2. Hardware budgets
-  const vramBudgetGb = Math.max(0, hardware.vramGb - options.vramReserveGb);
-  const ramBudgetGb = Math.max(0, hardware.ramGb - options.ramReserveGb);
-  const diskEnough = hardware.freeDiskGb >= model.fileSizeGb + 12;
+  // 2. Budgets
+  const vramBudgetGb = Math.max(0, hardware.vramGb - vramReserveGb);
+  const ramBudgetGb = Math.max(0, hardware.ramGb - ramReserveGb);
+  const diskEnough = hardware.freeDiskGb >= model.fileSizeGb + (extreme ? 6 : 12);
 
   const totalMoELayers = model.isMoE ? Math.max(1, model.blockCount) : 0;
   const gbPerMoELayer = totalMoELayers > 0 ? model.routedExpertsGb / totalMoELayers : 0;
@@ -129,20 +147,16 @@ export function planModelTiers(
   let hotExpertsGb = 0;
   let nGpuLayers = 999;
 
-  // Dense/attention + KV cache get highest priority in VRAM
   const baseNeededVram = model.denseAndSharedGb + kvCacheGb;
 
   if (hardware.vramGb <= 0.5) {
-    // Pure CPU mode
     vramDenseSharedGb = 0;
     spilledDenseGb = model.denseAndSharedGb + kvCacheGb;
     hotExpertLayers = 0;
     nGpuLayers = 0;
   } else if (baseNeededVram <= vramBudgetGb) {
-    // All dense/attention/shared layers + KV fit cleanly in VRAM!
     vramDenseSharedGb = model.denseAndSharedGb;
     const remainingVramForExperts = Math.max(0, vramBudgetGb - baseNeededVram);
-
     if (model.isMoE && gbPerMoELayer > 0) {
       const maxFitLayers = Math.min(totalMoELayers, Math.floor(remainingVramForExperts / gbPerMoELayer));
       hotExpertLayers =
@@ -153,7 +167,6 @@ export function planModelTiers(
     }
     nGpuLayers = 999;
   } else {
-    // Even dense/attention + KV exceeds VRAM -> partial GPU layer offload
     const availableForDense = Math.max(0, vramBudgetGb - kvCacheGb * 0.6);
     const fitFraction = Math.max(0, Math.min(1, availableForDense / Math.max(0.1, model.denseAndSharedGb)));
     nGpuLayers = Math.floor(model.blockCount * fitFraction);
@@ -166,11 +179,10 @@ export function planModelTiers(
   const vramUsedGb = round2(vramDenseSharedGb + kvCacheGb + hotExpertsGb);
   const vramUtilPct = hardware.vramGb > 0 ? Math.min(100, round1((vramUsedGb / hardware.vramGb) * 100)) : 0;
 
-  // 3. Tier 2 (System RAM) & Tier 3 (NVMe SSD Cold Streaming)
+  // 3. Tier 2 (RAM) & Tier 3 (NVMe)
   const remainingExpertLayers = Math.max(0, totalMoELayers - hotExpertLayers);
   const remainingExpertsGb = round2(Math.max(0, model.routedExpertsGb - hotExpertsGb));
 
-  // Engram tables ALWAYS stream from NVMe SSD via mmap by design (unless huge RAM allows caching)
   const ramNeededForSpill = spilledDenseGb + (vramDenseSharedGb === 0 ? kvCacheGb : 0);
   const ramAvailableForExperts = Math.max(0, ramBudgetGb - ramNeededForSpill);
 
@@ -182,8 +194,6 @@ export function planModelTiers(
   if (remainingExpertsGb <= ramAvailableForExperts) {
     warmExpertLayers = remainingExpertLayers;
     warmExpertsGb = remainingExpertsGb;
-    coldExpertLayers = 0;
-    coldExpertsGb = 0;
   } else if (gbPerMoELayer > 0) {
     warmExpertLayers = Math.min(remainingExpertLayers, Math.floor(ramAvailableForExperts / gbPerMoELayer));
     warmExpertsGb = round2(warmExpertLayers * gbPerMoELayer);
@@ -197,16 +207,18 @@ export function planModelTiers(
 
   const needsSsdStreaming = coldExpertsGb > 0.2 || engramStreamGb > 0;
   const mmapEnabled =
-    options.mmapPolicy === "on"
+    extreme
       ? true
-      : options.mmapPolicy === "off"
-        ? false
-        : needsSsdStreaming;
+      : options.mmapPolicy === "on"
+        ? true
+        : options.mmapPolicy === "off"
+          ? false
+          : needsSsdStreaming;
 
-  // 4. Speculative decoding
+  // 4. Speculative
   const specSpeedup = options.useSpeculative ? 1.45 : 1.0;
 
-  // 5. Physics-based throughput model (tok/s)
+  // 5. Physics Throughput Model
   const bytesPerParam = model.fileSizeGb / Math.max(0.5, model.totalParamsB);
   const activeTotalGb = Math.min(model.fileSizeGb, model.activeParamsB * bytesPerParam);
   const activeDenseGb = Math.min(model.denseAndSharedGb, activeTotalGb * (model.isMoE ? 0.35 : 1.0));
@@ -216,7 +228,6 @@ export function planModelTiers(
   const warmRatio = totalMoELayers > 0 ? warmExpertLayers / totalMoELayers : 0;
   const coldRatio = totalMoELayers > 0 ? coldExpertLayers / totalMoELayers : 0;
 
-  // Hot expert cache hit boost: top-frequency experts in VRAM hit ~1.25x better than uniform
   const effectiveHotHit = Math.min(1, hotRatio * (hotRatio > 0 && hotRatio < 1 ? 1.25 : 1));
   const remAfterHot = Math.max(0, 1 - effectiveHotHit);
   const effectiveWarmFrac = warmRatio + coldRatio > 0 ? remAfterHot * (warmRatio / (warmRatio + coldRatio)) : 0;
@@ -225,32 +236,40 @@ export function planModelTiers(
   const vramDenseFrac = model.denseAndSharedGb > 0 ? vramDenseSharedGb / model.denseAndSharedGb : 1;
   const activeReadVramGb = activeDenseGb * vramDenseFrac + activeRoutedGb * effectiveHotHit + kvCacheGb * 0.25;
   const activeReadRamGb = activeDenseGb * (1 - vramDenseFrac) + activeRoutedGb * effectiveWarmFrac;
-  // Random-access NVMe read for cold MoE experts is much slower (~18% of seq bandwidth); Engram row lookups are tiny (~4MB/tok)
   const activeReadSsdGb = activeRoutedGb * effectiveColdFrac + (engramStreamGb > 0 ? 0.008 : 0);
 
   const tVram = activeReadVramGb / Math.max(20, hardware.vramBandwidthGbps * 0.78);
   const tRam = activeReadRamGb / Math.max(12, hardware.ramBandwidthGbps * 0.72);
-  // Cold MoE expert random paging penalty
-  const effectiveSsdBw = coldExpertsGb > 0 ? hardware.diskReadGbps * 0.16 : hardware.diskReadGbps * 0.55;
+  // DirectIO bypasses OS double-buffering & page-cache thrashing (~1.7x better sustained random NVMe throughput!)
+  const dioBoost = extreme ? 1.65 : 1.0;
+  const effectiveSsdBw =
+    coldExpertsGb > 0 ? hardware.diskReadGbps * 0.16 * dioBoost : hardware.diskReadGbps * 0.55;
   const tSsd = activeReadSsdGb / Math.max(0.25, effectiveSsdBw);
 
-  // GPU and CPU overlap partially (~20% overlap in hybrid pipeline)
+  // Small network latency penalty when RPC cluster is active
+  const rpcPenalty = activeRpcNodes.length > 0 ? 0.82 : 1.0;
   const overlappedComputeTime = Math.max(tVram, tRam) + Math.min(tVram, tRam) * 0.78 + tSsd;
-  let estDecodeTokPerSec = overlappedComputeTime > 0 ? (1 / overlappedComputeTime) * specSpeedup : 0;
+  let estDecodeTokPerSec =
+    overlappedComputeTime > 0 ? (1 / overlappedComputeTime) * specSpeedup * rpcPenalty : 0;
   estDecodeTokPerSec = Math.min(350, round1(estDecodeTokPerSec));
 
-  // Prefill is compute/bandwidth bound and faster per token due to batching
   const prefillActiveGb = (model.activePrefillParamsB ?? model.activeParamsB) * bytesPerParam;
-  const prefillMultiplier = coldExpertsGb > 0 ? 1.6 : activeReadRamGb > 0.2 ? 6.5 : 14.0;
+  const prefillMultiplier = coldExpertsGb > 0 ? 1.8 : activeReadRamGb > 0.2 ? 6.5 : 14.0;
   const estPrefillTokPerSec = round1(
-    Math.min(4500, Math.max(estDecodeTokPerSec * 1.4, (estDecodeTokPerSec * prefillMultiplier * activeTotalGb) / Math.max(0.4, prefillActiveGb)))
+    Math.min(
+      4500,
+      Math.max(
+        estDecodeTokPerSec * 1.4,
+        (estDecodeTokPerSec * prefillMultiplier * activeTotalGb) / Math.max(0.4, prefillActiveGb)
+      )
+    )
   );
 
-  // 6. Fit Verdict, Warnings & Recommendations
+  // 6. Bilingual Fit Verdict, Warnings & Recommendations
   const warnings: string[] = [];
   const recommendations: string[] = [];
   let fitVerdict: FitVerdict = "good";
-  let fitLabel = "Хорошо подходит";
+  let fitLabel = en ? "Optimal Hybrid" : "Оптимальный гибрид";
   let fitSummary = "";
   let bottleneck: BottleneckType = "vram-bandwidth";
 
@@ -264,57 +283,85 @@ export function planModelTiers(
     (coldExpertsGb > 0 && coldExpertsGb > Math.max(ramBudgetGb * 0.8, 12)) ||
     (vramUsedGb > hardware.vramGb * 1.02 && hardware.vramGb > 0);
 
-  if (severeOom) {
+  if (severeOom && extreme && diskEnough && spilledDenseGb <= ramBudgetGb) {
+    fitVerdict = "extreme-stream";
+    fitLabel = en ? "Extreme DirectIO Stream" : "Экстрим NVMe DirectIO";
+    bottleneck = "ssd-io";
+    estDecodeTokPerSec = Math.max(0.6, estDecodeTokPerSec);
+    fitSummary = en
+      ? `Unlocked via DirectIO (--load-mode dio) + Q4 KV: ${coldExpertsGb} GB of cold experts stream directly from NVMe without OS pagefile crashes.`
+      : `Разблокировано через DirectIO (--load-mode dio) + KV Q4: ${coldExpertsGb} ГБ холодных экспертов стримятся напрямую с NVMe без вылета OOM.`;
+  } else if (severeOom) {
     fitVerdict = "oom";
-    fitLabel = "Не помещается (OOM / своп)";
+    fitLabel = en ? "Won't Fit (OOM / Swap)" : "Не помещается (OOM / своп)";
     bottleneck = "oom";
     estDecodeTokPerSec = Math.min(estDecodeTokPerSec, 0.4);
-    fitSummary = `Модель требует ~${round1(model.denseAndSharedGb + model.routedExpertsGb)} ГБ под веса (плюс ${engramStreamGb} ГБ таблиц), но свободно только ${round1(vramBudgetGb)} ГБ VRAM и ${round1(ramBudgetGb)} ГБ RAM.`;
+    fitSummary = en
+      ? `Model needs ~${round1(model.denseAndSharedGb + model.routedExpertsGb)} GB for weights (+ ${engramStreamGb} GB tables), but only ${round1(vramBudgetGb)} GB VRAM & ${round1(ramBudgetGb)} GB RAM are free.`
+      : `Модель требует ~${round1(model.denseAndSharedGb + model.routedExpertsGb)} ГБ под веса (плюс ${engramStreamGb} ГБ таблиц), но свободно только ${round1(vramBudgetGb)} ГБ VRAM и ${round1(ramBudgetGb)} ГБ RAM.`;
   } else if (coldExpertsGb > 0.5) {
     fitVerdict = "ssd-stream";
-    fitLabel = "SSD-стриминг (медленно)";
-    fitSummary = `${coldExpertsGb} ГБ холодных MoE-экспертов не влезают в RAM и будут подгружаться с NVMe через --mmap.`;
+    fitLabel = en ? "NVMe SSD Stream" : "SSD-стриминг (медленно)";
+    fitSummary = en
+      ? `${coldExpertsGb} GB of cold MoE experts overflow RAM and stream from NVMe via mmap.`
+      : `${coldExpertsGb} ГБ холодных MoE-экспертов не влезают в RAM и подгружаются с NVMe.`;
   } else if (spilledDenseGb > 0.2 || ramUtilPct > 86 || vramUtilPct > 94) {
     fitVerdict = "tight";
-    fitLabel = "Впритык по памяти";
-    fitSummary = `Помещается с минимальным запасом: VRAM ${vramUtilPct}%, RAM ${ramUtilPct}%.`;
+    fitLabel = en ? "Tight Memory Fit" : "Впритык по памяти";
+    fitSummary = en
+      ? `Fits with minimal headroom: VRAM ${vramUtilPct}%, RAM ${ramUtilPct}%.`
+      : `Помещается с минимальным запасом: VRAM ${vramUtilPct}%, RAM ${ramUtilPct}%.`;
   } else if (hotRatio >= 0.99 && spilledDenseGb === 0 && engramStreamGb === 0) {
     fitVerdict = "optimal";
-    fitLabel = "Полностью в VRAM";
-    fitSummary = `Вся модель и KV-кэш (${ctxSize} токенов) помещаются в видеопамять без офлоуда в RAM.`;
+    fitLabel = en ? "Full VRAM" : "Полностью в VRAM";
+    fitSummary = en
+      ? `Entire model and KV cache (${ctxSize.toLocaleString("en-US")} tokens) fit cleanly in GPU VRAM.`
+      : `Вся модель и KV-кэш (${ctxSize.toLocaleString("ru-RU")} токенов) полностью помещаются в VRAM.`;
   } else {
     fitVerdict = "good";
-    fitLabel = "Оптимальный гибрид";
-    fitSummary = `Плотные слои, attention и ${hotExpertLayers}/${totalMoELayers} слоёв горячих экспертов в VRAM; ${warmExpertLayers} слоёв в быстрой RAM.`;
+    fitLabel = en ? "Optimal Hybrid" : "Оптимальный гибрид";
+    fitSummary = en
+      ? `Dense/attention + ${hotExpertLayers}/${totalMoELayers} hot MoE layers in GPU VRAM; ${warmExpertLayers} warm layers in DDR RAM.`
+      : `Плотные слои, attention и ${hotExpertLayers}/${totalMoELayers} горячих MoE-слоёв в VRAM; ${warmExpertLayers} слоёв в быстрой RAM.`;
   }
 
   if (!diskEnough) {
     warnings.push(
-      `На диске свободно ${hardware.freeDiskGb} ГБ, а модели нужно ${model.fileSizeGb} ГБ (+ минимум 12 ГБ запаса для ОС и SLC-кэша NVMe).`
+      en
+        ? `Only ${hardware.freeDiskGb} GB free on disk, while model requires ${model.fileSizeGb} GB.`
+        : `На диске свободно ${hardware.freeDiskGb} ГБ, а модели нужно ${model.fileSizeGb} ГБ.`
     );
   }
   if (spilledDenseGb > 0) {
     warnings.push(
-      `${spilledDenseGb} ГБ плотных/attention слоёв не влезли в ${hardware.vramGb} ГБ VRAM и вынесены в RAM — скорость заметно снизится.`
+      en
+        ? `${spilledDenseGb} GB of attention/dense layers overflowed ${hardware.vramGb} GB VRAM into RAM.`
+        : `${spilledDenseGb} ГБ плотных/attention слоёв не влезли в ${hardware.vramGb} ГБ VRAM и вынесены в RAM.`
     );
-    recommendations.push("Снизьте контекст или переключите KV-кэш на q4_0, чтобы вернуть attention-слои в VRAM.");
   }
   if (coldExpertsGb > 0) {
     warnings.push(
-      `${coldExpertsGb} ГБ MoE-экспертов вытеснены на NVMe SSD. Генерация упрётся в скорость случайного чтения диска и будет изнашивать SSD.`
+      en
+        ? `${coldExpertsGb} GB of MoE experts stream from NVMe SSD. Generation is bounded by random NVMe read speed.`
+        : `${coldExpertsGb} ГБ MoE-экспертов стримятся с NVMe SSD. Скорость упрётся в случайное чтение диска.`
     );
+    if (!extreme && diskEnough) {
+      recommendations.push(
+        en
+          ? "Enable Extreme DirectIO Mode below (--load-mode dio) or add a Friend's PC in Multi-PC RPC Cluster to unlock running this model."
+          : "Включи «Экстрим NVMe DirectIO» ниже (--load-mode dio) или добавь ПК друга в RPC-кластер, чтобы запустить эту модель."
+      );
+    }
+  }
+  if (effectiveKvQuant === "f16" && kvCacheGb > 1.5 && hardware.vramGb <= 12) {
     recommendations.push(
-      `Для работы полностью из VRAM+RAM без свопа нужно минимум ${Math.ceil(model.denseAndSharedGb + model.routedExpertsGb + kvCacheGb + options.ramReserveGb - vramBudgetGb)} ГБ системной RAM.`
+      en
+        ? "Switch KV cache to Q8_0 or Q4_0 to free GPU VRAM for more hot MoE experts."
+        : "Переключи KV-кэш на Q8_0 или Q4_0 — освободишь VRAM под дополнительные горячие MoE-эксперты."
     );
-  }
-  if (options.kvQuant === "f16" && kvCacheGb > 1.5 && hardware.vramGb <= 12) {
-    recommendations.push("Переключите KV-кэш на q8_0 — это освободит до 47% видеопамяти под дополнительные горячие MoE-эксперты.");
-  }
-  if (model.isMoE && !options.useSpeculative && fitVerdict !== "oom") {
-    recommendations.push("Подключение draft-модели (Speculative Decoding / MTP) ускорит генерацию ещё в ~1.4x.");
   }
 
-  // 7. Construct exact llama-server command line
+  // 7. Build exact llama-server command line
   const modelArg = options.modelPath || model.localPath || `models/${model.ggufHint ?? `${model.id}.gguf`}`;
   const tensorOverrides: string[] = [];
   const nCpuMoeLayers = Math.max(0, totalMoELayers - hotExpertLayers);
@@ -332,12 +379,16 @@ export function planModelTiers(
     String(nGpuLayers)
   ];
 
+  if (activeRpcNodes.length > 0) {
+    args.push("--rpc", activeRpcNodes.map((n) => n.address.trim()).join(","));
+  }
+
   if (options.flashAttn) {
     args.push("-fa", "on");
   }
 
-  if (options.kvQuant !== "f16") {
-    args.push("-ctk", options.kvQuant, "-ctv", options.kvQuant);
+  if (effectiveKvQuant !== "f16") {
+    args.push("-ctk", effectiveKvQuant, "-ctv", effectiveKvQuant);
   }
 
   if (model.isMoE && nCpuMoeLayers > 0 && nGpuLayers > 0) {
@@ -353,19 +404,20 @@ export function planModelTiers(
     }
   }
 
-  // Threading: physical cores for decode, higher thread count for batched prefill
   const decodeThreads = Math.max(2, Math.min(hardware.cpuCores, Math.ceil(hardware.cpuCores * 0.75)));
   const prefillThreads = Math.max(decodeThreads, Math.min(hardware.cpuThreads, hardware.cpuCores + 4));
   args.push("-t", String(decodeThreads), "-tb", String(prefillThreads));
 
-  // Chunked prefill batch sizing & Turbo speed optimizations (single slot + prompt cache reuse)
-  args.push("-b", String(options.batchSize), "-ub", String(options.ubatchSize));
+  const ubatch = extreme ? Math.min(options.ubatchSize, 512) : options.ubatchSize;
+  args.push("-b", String(options.batchSize), "-ub", String(ubatch));
 
   if (options.turboMode) {
     args.push("-np", "1", "--cache-reuse", "256", "--cont-batching");
   }
 
-  if (options.mmapPolicy === "off") {
+  if (extreme) {
+    args.push("--load-mode", "dio");
+  } else if (options.mmapPolicy === "off") {
     args.push("--load-mode", "none");
   } else if (options.mmapPolicy === "on") {
     args.push("--load-mode", "mmap");
@@ -388,7 +440,7 @@ export function planModelTiers(
     tiers: {
       vram: {
         totalGb: hardware.vramGb,
-        reserveGb: options.vramReserveGb,
+        reserveGb: vramReserveGb,
         budgetGb: round2(vramBudgetGb),
         denseSharedGb: round2(vramDenseSharedGb),
         kvCacheGb,
@@ -400,7 +452,7 @@ export function planModelTiers(
       },
       ram: {
         totalGb: hardware.ramGb,
-        reserveGb: options.ramReserveGb,
+        reserveGb: ramReserveGb,
         budgetGb: round2(ramBudgetGb),
         spilledDenseGb,
         warmExpertsGb,

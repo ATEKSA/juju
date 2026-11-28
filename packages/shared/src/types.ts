@@ -1,8 +1,17 @@
 export type GpuVendor = "nvidia" | "amd" | "intel" | "apple" | "cpu";
 export type KvQuant = "f16" | "q8_0" | "q4_0";
 export type KvCompression = "gqa" | "mla" | "ced";
-export type FitVerdict = "optimal" | "good" | "tight" | "ssd-stream" | "oom";
+export type FitVerdict = "optimal" | "good" | "tight" | "ssd-stream" | "extreme-stream" | "oom";
 export type BottleneckType = "vram-bandwidth" | "ram-bandwidth" | "ssd-io" | "oom";
+
+export interface ClusterNode {
+  id: string;
+  name: string;
+  address: string; // e.g. 192.168.1.50:50052
+  vramGb: number;
+  ramGb: number;
+  enabled: boolean;
+}
 
 export interface HardwareProfile {
   id: string;
@@ -69,6 +78,9 @@ export interface PlanOptions {
   mmapPolicy: "auto" | "on" | "off";
   flashAttn: boolean;
   turboMode: boolean;
+  extremeStream: boolean;
+  rpcNodes?: ClusterNode[];
+  lang?: "ru" | "en";
   batchSize: number;
   ubatchSize: number;
   host: string;

@@ -131,8 +131,12 @@ export function App() {
 
   const currentPlan = useMemo(() => {
     if (!state || !activeModel) return null;
-    return planModelTiers(activeModel, state.hardware.active, planOptions);
-  }, [state, activeModel, planOptions]);
+    return planModelTiers(activeModel, state.hardware.active, {
+      ...planOptions,
+      rpcNodes: state.cluster?.nodes ?? [],
+      lang
+    });
+  }, [state, activeModel, planOptions, lang]);
 
   const handleSelectHardware = async (
     presetId: string | null,
@@ -424,12 +428,13 @@ export function App() {
 
             {view === "tierer" && (
               <TierVisualizer
+                lang={lang}
                 plan={currentPlan}
-                models={state.models}
                 options={planOptions}
-                onModelChange={handleModelChange}
+                clusterNodes={state.cluster?.nodes ?? []}
                 onOptionsChange={handleOptionsChange}
                 onLaunch={() => void handleLaunchEngine()}
+                onOpenConnect={() => setView("connect")}
               />
             )}
 
@@ -470,7 +475,7 @@ export function App() {
               />
             )}
 
-            {view === "monitor" && <MonitorView telemetry={telemetry} logs={logs} />}
+            {view === "monitor" && <MonitorView lang={lang} telemetry={telemetry} logs={logs} />}
 
             {view === "connect" && (
               <ConnectView
@@ -478,8 +483,30 @@ export function App() {
                 activeModelId={activeModelId}
                 engine={engine}
                 network={state.network}
+                clusterNodes={state.cluster?.nodes ?? []}
+                rpcWorker={
+                  state.cluster?.worker ?? {
+                    running: false,
+                    port: 50052,
+                    pid: null,
+                    binaryFound: false
+                  }
+                }
                 onEngineUpdated={handleEngineUpdated}
                 onNetworkUpdated={handleNetworkUpdated}
+                onClusterUpdated={(nodes, worker) =>
+                  setState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          cluster: {
+                            nodes,
+                            worker: worker ?? prev.cluster.worker
+                          }
+                        }
+                      : prev
+                  )
+                }
               />
             )}
           </div>

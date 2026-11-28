@@ -1,7 +1,20 @@
 import { useState } from "react";
-import { Check, Copy, Link2, Play, Plug, RefreshCw, ShieldCheck, Unplug, Wifi } from "lucide-react";
-import type { EngineRuntimeState, NetworkShareConfig } from "@simple/shared";
-import { api } from "../api";
+import {
+  Check,
+  Cloud,
+  Copy,
+  Link2,
+  Network,
+  Play,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Unplug,
+  Wifi
+} from "lucide-react";
+import type { ClusterNode, EngineRuntimeState, NetworkShareConfig } from "@simple/shared";
+import { api, type RpcWorkerStatus } from "../api";
 import { tr, type Lang } from "../i18n";
 
 interface Props {
@@ -9,26 +22,50 @@ interface Props {
   activeModelId: string;
   engine: EngineRuntimeState;
   network: NetworkShareConfig;
+  clusterNodes: ClusterNode[];
+  rpcWorker: RpcWorkerStatus;
   onEngineUpdated: (engine: EngineRuntimeState) => void;
   onNetworkUpdated: (cfg: NetworkShareConfig) => void;
+  onClusterUpdated: (nodes: ClusterNode[], worker?: RpcWorkerStatus) => void;
 }
+
+const CLOUD_PRESETS = [
+  { name: "DeepSeek API (V4.1 / R1)", url: "https://api.deepseek.com", model: "deepseek-chat" },
+  { name: "OpenRouter (DeepSeek / Claude / GPT)", url: "https://openrouter.ai/api", model: "deepseek/deepseek-chat" },
+  { name: "Groq (Ultra-Fast)", url: "https://api.groq.com/openai", model: "llama-3.3-70b-versatile" },
+  { name: "Local Ollama", url: "http://127.0.0.1:11434", model: "qwen3:30b-a3b" }
+];
 
 export function ConnectView({
   lang,
   activeModelId,
   engine,
   network,
+  clusterNodes,
+  rpcWorker,
   onEngineUpdated,
-  onNetworkUpdated
+  onNetworkUpdated,
+  onClusterUpdated
 }: Props) {
+  const en = lang === "en";
   const [pairingInput, setPairingInput] = useState("");
   const [peerStatus, setPeerStatus] = useState<string | null>(null);
   const [peerErr, setPeerErr] = useState<string | null>(null);
   const [connectingPeer, setConnectingPeer] = useState(false);
 
-  const [upstreamUrl, setUpstreamUrl] = useState("http://127.0.0.1:11434");
-  const [upstreamModel, setUpstreamModel] = useState("qwen3:30b-a3b");
+  // Multi-PC RPC Cluster
+  const [rpcAddr, setRpcAddr] = useState("");
+  const [rpcName, setRpcName] = useState("Friend RTX Node");
+  const [rpcVram, setRpcVram] = useState("12");
+  const [rpcRam, setRpcRam] = useState("32");
+  const [rpcErr, setRpcErr] = useState<string | null>(null);
+
+  // Cloud / External OpenAI Upstream
+  const [upstreamUrl, setUpstreamUrl] = useState("https://api.deepseek.com");
+  const [upstreamModel, setUpstreamModel] = useState("deepseek-chat");
+  const [upstreamKey, setUpstreamKey] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [probeOut, setProbeOut] = useState<string | null>(null);
 
@@ -51,9 +88,9 @@ export function ConnectView({
       const res = await api.connectPeer(pairingInput.trim());
       onEngineUpdated(res.engine);
       setPeerStatus(
-        lang === "en"
-          ? `Connected to ${res.peerInfo.hostName} (${res.peerInfo.gpuName}) · model: ${res.peerInfo.activeModelName}`
-          : `Подключено к ${res.peerInfo.hostName} (${res.peerInfo.gpuName}) · модель: ${res.peerInfo.activeModelName}`
+        en
+          ? `Connected to ${res.peerInfo.hostName} (${res.peerInfo.gpuName}) · ${res.peerInfo.activeModelName}`
+          : `Подключено к ${res.peerInfo.hostName} (${res.peerInfo.gpuName}) · ${res.peerInfo.activeModelName}`
       );
     } catch (err) {
       setPeerErr((err as Error).message);
@@ -62,22 +99,40 @@ export function ConnectView({
     }
   };
 
-  const handleToggleHost = async () => {
-    const cfg = await api.setNetworkShare(!network.enabled);
-    onNetworkUpdated(cfg);
+  const handleAddRpcNode = async () => {
+    if (!rpcAddr.trim()) return;
+    setRpcErr(null);
+    try {
+      const res = await api.saveClusterNode({
+        name: rpcName.trim() || rpcAddr.trim(),
+        address: rpcAddr.trim(),
+        vramGb: Number(rpcVram) || 8,
+        ramGb: Number(rpcRam) || 32,
+        enabled: true
+      });
+      setRpcAddr("");
+      onClusterUpdated(res.nodes);
+    } catch (err) {
+      setRpcErr((err as Error).message);
+    }
   };
 
-  const handleRotateToken = async () => {
-    const cfg = await api.rotateNetworkToken();
-    onNetworkUpdated(cfg);
+  const handleToggleRpcWorker = async () => {
+    setRpcErr(null);
+    try {
+      const res = rpcWorker.running ? await api.stopRpcWorker() : await api.startRpcWorker(50052);
+      onClusterUpdated(clusterNodes, res.worker);
+    } catch (err) {
+      setRpcErr((err as Error).message);
+    }
   };
 
   const handleConnectUpstream = async () => {
     setStatusMsg("");
     try {
-      const res = await api.connectUpstream(upstreamUrl, upstreamModel);
+      const res = await api.connectUpstream(upstreamUrl, upstreamModel, upstreamKey);
       onEngineUpdated(res.engine);
-      setStatusMsg(`Connected: ${upstreamUrl}`);
+      setStatusMsg(en ? `Connected: ${upstreamModel}` : `Подключено: ${upstreamModel}`);
     } catch (err) {
       setStatusMsg(`Error: ${(err as Error).message}`);
     }
@@ -88,40 +143,18 @@ export function ConnectView({
     try {
       const res = await fetch("/v1/messages", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "anthropic-version": "2023-06-01"
-        },
+        headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
         body: JSON.stringify({
           model: activeModelId,
           max_tokens: 128,
           messages: [{ role: "user", content: "Ping" }]
         })
       });
-      const json = await res.json();
-      setProbeOut(JSON.stringify(json, null, 2));
+      setProbeOut(JSON.stringify(await res.json(), null, 2));
     } catch (err) {
       setProbeOut(`Error: ${(err as Error).message}`);
     }
   };
-
-  const snippets = [
-    {
-      id: "claude-code",
-      title: "Claude Code (Anthropic Messages API)",
-      desc:
-        lang === "en"
-          ? "SiMplE translates /v1/messages (streaming, thinking, tool_use) to your local or Friend PC model."
-          : "SiMplE транслирует /v1/messages (streaming, thinking, tool_use) в локальную модель или ПК друга.",
-      code: `$env:ANTHROPIC_BASE_URL="${apiBase}"\n$env:ANTHROPIC_API_KEY="simple-local"\nclaude --model ${activeModelId}`
-    },
-    {
-      id: "opencode",
-      title: "OpenCode / Codex CLI / Aider (OpenAI API)",
-      desc: lang === "en" ? "Direct OpenAI-compatible localhost endpoint." : "Прямой OpenAI-совместимый эндпоинт на localhost.",
-      code: `$env:OPENAI_BASE_URL="${apiBase}/v1"\n$env:OPENAI_API_KEY="simple-local"\naider --model openai/${activeModelId}`
-    }
-  ];
 
   return (
     <div className="page-scroll">
@@ -137,12 +170,120 @@ export function ConnectView({
           </button>
         </div>
 
-        {/* 1. Connect to Friend's PC (Remote GPU Client + Local Files Agent!) */}
-        <div className="panel" style={{ borderColor: engine.mode === "remote-peer" ? "var(--tier-ssd)" : undefined }}>
+        {/* 1. Multi-PC Distributed RPC Cluster (Combine VRAM + RAM!) */}
+        <div className="panel featured">
           <div className="panel-head">
             <div>
               <h2 className="panel-title" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Wifi size={16} color="var(--tier-ssd)" />
+                <Network size={16} color="#c4b5fd" />
+                {en
+                  ? "Multi-PC RPC Cluster (Combine VRAM + RAM across PCs)"
+                  : "Мульти-ПК RPC-кластер (сложить VRAM + RAM нескольких ПК)"}
+              </h2>
+              <div className="panel-sub">
+                {en
+                  ? "Pool GPUs & RAM via llama.cpp --rpc so 125B–763B models split layers across your PC + your friends' PCs."
+                  : "Объединяет видеокарты и ОЗУ через llama.cpp --rpc: слои 125B–763B моделей раскидываются сразу на твой ПК и ПК друзей."}
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`btn sm ${rpcWorker.running ? "danger" : "accent"}`}
+              onClick={() => void handleToggleRpcWorker()}
+            >
+              {rpcWorker.running
+                ? en
+                  ? `Stop RPC Worker (:${rpcWorker.port})`
+                  : `Остановить RPC-узел (:${rpcWorker.port})`
+                : en
+                  ? "Start RPC Worker (:50052)"
+                  : "Отдать свою GPU в кластер (:50052)"}
+            </button>
+          </div>
+
+          {clusterNodes.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+              {clusterNodes.map((n) => (
+                <div
+                  key={n.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "8px 12px",
+                    background: "rgba(255,255,255,0.035)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 9
+                  }}
+                >
+                  <div>
+                    <strong style={{ fontSize: 13 }}>{n.name}</strong>
+                    <span className="mono" style={{ marginLeft: 10, fontSize: 12, color: "var(--ink-muted)" }}>
+                      {n.address} · +{n.vramGb}G VRAM · +{n.ramGb}G RAM
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div
+                      className={`switch violet ${n.enabled ? "on" : ""}`}
+                      role="switch"
+                      aria-checked={n.enabled}
+                      tabIndex={0}
+                      onClick={() =>
+                        void api.saveClusterNode({ ...n, enabled: !n.enabled }).then((r) => onClusterUpdated(r.nodes))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      onClick={() => void api.removeClusterNode(n.id).then((r) => onClusterUpdated(r.nodes))}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div className="field" style={{ flex: 1, minWidth: 190 }}>
+              <label>{en ? "Friend RPC Address" : "Адрес RPC друга (IP:50052)"}</label>
+              <input
+                className="input mono"
+                value={rpcAddr}
+                onChange={(e) => setRpcAddr(e.target.value)}
+                placeholder="192.168.1.50:50052"
+              />
+            </div>
+            <div className="field" style={{ width: 150 }}>
+              <label>{en ? "Node Name" : "Название"}</label>
+              <input className="input" value={rpcName} onChange={(e) => setRpcName(e.target.value)} />
+            </div>
+            <div className="field" style={{ width: 92 }}>
+              <label>+VRAM (G)</label>
+              <input className="input mono" type="number" value={rpcVram} onChange={(e) => setRpcVram(e.target.value)} />
+            </div>
+            <div className="field" style={{ width: 92 }}>
+              <label>+RAM (G)</label>
+              <input className="input mono" type="number" value={rpcRam} onChange={(e) => setRpcRam(e.target.value)} />
+            </div>
+            <button type="button" className="btn primary" onClick={() => void handleAddRpcNode()}>
+              <Plus size={14} /> {en ? "Add Node" : "Добавить"}
+            </button>
+          </div>
+          {rpcErr && (
+            <div className="alert-item err" style={{ marginTop: 10 }}>
+              {rpcErr}
+            </div>
+          )}
+        </div>
+
+        {/* 2. Friend PC Remote GPU Peer */}
+        <div className="panel">
+          <div className="panel-head">
+            <div>
+              <h2 className="panel-title" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <Wifi size={16} color="var(--tier-vram)" />
                 {tr(lang, "friendConnectTitle")}
               </h2>
               <div className="panel-sub">{tr(lang, "friendConnectSub")}</div>
@@ -158,12 +299,6 @@ export function ConnectView({
               </button>
             )}
           </div>
-
-          {engine.mode === "remote-peer" && (
-            <div className="alert-item tip" style={{ marginBottom: 12 }}>
-              <strong>{tr(lang, "remoteBadge")}:</strong> {engine.activeModelName} ({engine.upstreamUrl})
-            </div>
-          )}
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <input
@@ -193,7 +328,7 @@ export function ConnectView({
           )}
         </div>
 
-        {/* 2. Host Mode: Share YOUR GPU with a Friend */}
+        {/* 3. Host Mode: Share YOUR GPU */}
         <div className="panel">
           <div className="panel-head">
             <div>
@@ -203,104 +338,117 @@ export function ConnectView({
               </h2>
               <div className="panel-sub">{tr(lang, "hostSub")}</div>
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <button
                 type="button"
                 className={`btn sm ${network.enabled ? "danger" : "primary"}`}
-                onClick={() => void handleToggleHost()}
+                onClick={() => void api.setNetworkShare(!network.enabled).then(onNetworkUpdated)}
               >
                 {network.enabled ? tr(lang, "hostDisable") : tr(lang, "hostEnable")}
               </button>
-              <button type="button" className="btn sm" onClick={() => void handleRotateToken()}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void api.rotateNetworkToken().then(onNetworkUpdated)}
+              >
                 <RefreshCw size={12} />
                 {tr(lang, "rotateToken")}
               </button>
             </div>
           </div>
 
-          {network.enabled ? (
+          {network.enabled && (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {network.addresses.length === 0 ? (
-                <div className="panel-sub">No active LAN/VPN IPv4 interfaces detected.</div>
-              ) : (
-                network.addresses.map((addr) => (
-                  <div
-                    key={addr.ip}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "8px 10px",
-                      background: "var(--bg-well)",
-                      border: "1px solid var(--border-strong)",
-                      borderRadius: "var(--radius-sm)"
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: 12, color: "var(--ink-subtle)" }}>{addr.iface}</div>
-                      <div className="mono" style={{ fontSize: 12.5, wordBreak: "break-all" }}>
-                        {addr.pairingCode}
-                      </div>
+              {network.addresses.map((addr) => (
+                <div
+                  key={addr.ip}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "8px 12px",
+                    background: "rgba(255,255,255,0.03)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 9
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>{addr.iface}</div>
+                    <div className="mono" style={{ fontSize: 12.5, wordBreak: "break-all" }}>
+                      {addr.pairingCode}
                     </div>
-                    <button
-                      type="button"
-                      className="btn sm primary"
-                      onClick={() => void copy(addr.ip, addr.pairingCode)}
-                    >
-                      {copiedId === addr.ip ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === addr.ip ? tr(lang, "copied") : tr(lang, "copyCode")}
-                    </button>
                   </div>
-                ))
-              )}
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => void copy(addr.ip, addr.pairingCode)}
+                  >
+                    {copiedId === addr.ip ? <Check size={13} /> : <Copy size={13} />}
+                    {copiedId === addr.ip ? tr(lang, "copied") : tr(lang, "copyCode")}
+                  </button>
+                </div>
+              ))}
               <div className="alert-item tip">{tr(lang, "hostFirewallTip")}</div>
-            </div>
-          ) : (
-            <div style={{ fontSize: 12.5, color: "var(--ink-subtle)" }}>
-              {lang === "en"
-                ? "Host Mode is currently OFF — only localhost (127.0.0.1) can access this server."
-                : "Host Mode сейчас выключен — доступ открыт только с этого ПК (127.0.0.1)."}
             </div>
           )}
         </div>
 
-        {/* 3. External Ollama / LM Studio */}
+        {/* 4. Cloud Turbo Bridge (DeepSeek API / OpenRouter / Ollama + Local Agent!) */}
         <div className="panel">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title" style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                <Plug size={15} color="var(--tier-vram)" />
-                Ollama / LM Studio / OpenAI Server
+              <h2 className="panel-title" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <Cloud size={15} color="var(--tier-vram)" />
+                {en
+                  ? "Cloud Turbo Bridge & Ollama (DeepSeek 763B / OpenRouter + Local Agent)"
+                  : "Cloud Turbo Bridge и Ollama (DeepSeek 763B / OpenRouter + локальный агент)"}
               </h2>
-              <div className="panel-sub mono">
-                mode: {engine.mode} {engine.upstreamUrl ? `(${engine.upstreamUrl})` : ""}
+              <div className="panel-sub">
+                {en
+                  ? "Run massive 700B+ models via API at 120+ tok/s while keeping full local file editing, YouTube & Live Preview."
+                  : "Запускай гигантские модели 700B+ по API на 120+ tok/s, сохраняя локальный доступ агента к твоим файлам, YouTube и Live Preview."}
               </div>
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-            <div className="field" style={{ flex: 1, minWidth: 220 }}>
-              <label>URL</label>
-              <input
-                className="input mono"
-                value={upstreamUrl}
-                onChange={(e) => setUpstreamUrl(e.target.value)}
-                placeholder="http://127.0.0.1:11434"
-              />
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+            {CLOUD_PRESETS.map((p) => (
+              <button
+                key={p.name}
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setUpstreamUrl(p.url);
+                  setUpstreamModel(p.model);
+                }}
+              >
+                {p.name}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div className="field" style={{ flex: 1, minWidth: 200 }}>
+              <label>Base URL</label>
+              <input className="input mono" value={upstreamUrl} onChange={(e) => setUpstreamUrl(e.target.value)} />
             </div>
-            <div className="field" style={{ width: 220 }}>
+            <div className="field" style={{ width: 190 }}>
               <label>Model ID</label>
+              <input className="input mono" value={upstreamModel} onChange={(e) => setUpstreamModel(e.target.value)} />
+            </div>
+            <div className="field" style={{ width: 200 }}>
+              <label>API Key ({en ? "optional for local" : "для облака"})</label>
               <input
                 className="input mono"
-                value={upstreamModel}
-                onChange={(e) => setUpstreamModel(e.target.value)}
-                placeholder="qwen3:30b-a3b"
+                type="password"
+                value={upstreamKey}
+                onChange={(e) => setUpstreamKey(e.target.value)}
+                placeholder="sk-..."
               />
             </div>
             <button type="button" className="btn primary" onClick={() => void handleConnectUpstream()}>
-              <Link2 size={14} />
-              Connect
+              <Link2 size={14} /> {en ? "Connect" : "Подключить"}
             </button>
           </div>
           {statusMsg && (
@@ -311,27 +459,36 @@ export function ConnectView({
         {probeOut && (
           <div className="panel">
             <div className="panel-head">
-              <h2 className="panel-title">/v1/messages response</h2>
+              <h2 className="panel-title">/v1/messages</h2>
             </div>
             <div className="cmd-block">{probeOut}</div>
           </div>
         )}
 
-        {snippets.map((s) => (
-          <div key={s.id} className="panel">
-            <div className="panel-head">
-              <div>
-                <h2 className="panel-title">{s.title}</h2>
-                <div className="panel-sub">{s.desc}</div>
+        <div className="panel">
+          <div className="panel-head">
+            <div>
+              <h2 className="panel-title">Claude Code & OpenCode Local Endpoints</h2>
+              <div className="panel-sub mono">
+                OpenAI: {apiBase}/v1 · Anthropic: {apiBase}/v1/messages
               </div>
-              <button type="button" className="btn sm" onClick={() => void copy(s.id, s.code)}>
-                {copiedId === s.id ? <Check size={14} /> : <Copy size={14} />}
-                {copiedId === s.id ? tr(lang, "copied") : tr(lang, "copyCode")}
-              </button>
             </div>
-            <div className="cmd-block">{s.code}</div>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() =>
+                void copy(
+                  "cli",
+                  `$env:ANTHROPIC_BASE_URL="${apiBase}"\n$env:ANTHROPIC_API_KEY="simple-local"\nclaude --model ${activeModelId}`
+                )
+              }
+            >
+              {copiedId === "cli" ? <Check size={14} /> : <Copy size={14} />}
+              {copiedId === "cli" ? tr(lang, "copied") : tr(lang, "copyCode")}
+            </button>
           </div>
-        ))}
+          <div className="cmd-block">{`$env:ANTHROPIC_BASE_URL="${apiBase}"\n$env:ANTHROPIC_API_KEY="simple-local"\nclaude --model ${activeModelId}`}</div>
+        </div>
       </div>
     </div>
   );

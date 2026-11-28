@@ -130,6 +130,26 @@ test("tierPlanner ignores undefined overrides cleanly without producing NaN", ()
   assert.equal(plan.fitVerdict, "good");
 });
 
+test("tierPlanner unlocks DeepSeek-V4.1-Flash via Extreme DirectIO and stacks Multi-PC RPC Cluster VRAM+RAM", () => {
+  const hw = HARDWARE_PRESETS.find((h) => h.id === "asus-tuf-f16-5050")!;
+  const model = MODEL_CATALOG.find((m) => m.id === "deepseek-v4-1-flash-iq1")!;
+
+  const extremePlan = planModelTiers(model, hw, { extremeStream: true, lang: "en" });
+  assert.equal(extremePlan.fitVerdict, "extreme-stream");
+  assert.match(extremePlan.llamaServer.commandLine, /--load-mode dio/);
+  assert.match(extremePlan.fitLabel, /Extreme DirectIO/);
+
+  const clusterPlan = planModelTiers(model, hw, {
+    extremeStream: true,
+    rpcNodes: [
+      { id: "n1", name: "Friend 4090", address: "192.168.1.50:50052", vramGb: 24, ramGb: 64, enabled: true }
+    ]
+  });
+  assert.equal(clusterPlan.tiers.vram.totalGb, 32);
+  assert.equal(clusterPlan.tiers.ram.totalGb, 96);
+  assert.match(clusterPlan.llamaServer.commandLine, /--rpc 192\.168\.1\.50:50052/);
+});
+
 test("buildLayerRangeRegex matches exact tail layers", () => {
   const pattern = new RegExp(`^blk\\.${buildLayerRangeRegex(12, 48)}\\.ffn_gate_exps\\.$`);
   assert.equal(pattern.test("blk.0.ffn_gate_exps."), false);

@@ -6,6 +6,7 @@ import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import {
   parseGgufHeader,
+  type ClusterNode,
   type EngineRuntimeState,
   type GgufInspectionResult,
   type TierPlan
@@ -35,6 +36,10 @@ export class LlamaRunner {
   private runtimeDir: string;
   private customDirsFile: string;
   private customDirs: string[] = [];
+  private clusterNodesFile: string;
+  private clusterNodes: ClusterNode[] = [];
+  private rpcProc: ChildProcess | null = null;
+  private rpcPort = 50052;
   private activePlan: TierPlan | null = null;
   private remoteAuthToken: string | null = null;
 
@@ -42,6 +47,7 @@ export class LlamaRunner {
     this.localModelsDir = path.join(rootDir, "models");
     this.runtimeDir = path.join(rootDir, "runtime", "llama-cpp");
     this.customDirsFile = path.join(rootDir, "model-dirs.json");
+    this.clusterNodesFile = path.join(rootDir, "cluster-nodes.json");
     this.state = {
       status: "stopped",
       mode: "llama-server",
@@ -71,7 +77,100 @@ export class LlamaRunner {
     await fsp.mkdir(this.localModelsDir, { recursive: true });
     await fsp.mkdir(this.runtimeDir, { recursive: true });
     await this.loadCustomDirs();
+    await this.loadClusterNodes();
     await this.detectBinary();
+  }
+
+  private async loadClusterNodes(): Promise<void> {
+    try {
+      if (fs.existsSync(this.clusterNodesFile)) {
+        const raw = JSON.parse(await fsp.readFile(this.clusterNodesFile, "utf-8")) as unknown;
+        if (Array.isArray(raw)) this.clusterNodes = raw as ClusterNode[];
+      }
+    } catch {
+      this.clusterNodes = [];
+    }
+  }
+
+  private async saveClusterNodes(): Promise<void> {
+    await fsp.writeFile(this.clusterNodesFile, JSON.stringify(this.clusterNodes, null, 2), "utf-8");
+  }
+
+  getClusterNodes(): ClusterNode[] {
+    return [...this.clusterNodes];
+  }
+
+  async saveClusterNode(node: ClusterNode): Promise<ClusterNode[]> {
+    const idx = this.clusterNodes.findIndex((n) => n.id === node.id);
+    if (idx === -1) this.clusterNodes.push(node);
+    else this.clusterNodes[idx] = node;
+    await this.saveClusterNodes();
+    return this.getClusterNodes();
+  }
+
+  async removeClusterNode(id: string): Promise<ClusterNode[]> {
+    this.clusterNodes = this.clusterNodes.filter((n) => n.id !== id);
+    await this.saveClusterNodes();
+    return this.getClusterNodes();
+  }
+
+  getRpcWorkerStatus(): { running: boolean; port: number; pid: number | null; binaryFound: boolean } {
+    const bin = this.findSiblingBinary(process.platform === "win32" ? "rpc-server.exe" : "rpc-server");
+    return {
+      running: Boolean(this.rpcProc && !this.rpcProc.killed),
+      port: this.rpcPort,
+      pid: this.rpcProc?.pid ?? null,
+      binaryFound: Boolean(bin)
+    };
+  }
+
+  private findSiblingBinary(exeName: string): string | null {
+    const candidates: string[] = [];
+    if (this.state.llamaBinaryPath) {
+      candidates.push(path.join(path.dirname(this.state.llamaBinaryPath), exeName));
+    }
+    candidates.push(path.join(this.runtimeDir, exeName));
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+
+  async startRpcWorker(port = 50052): Promise<{ running: boolean; port: number; pid: number | null; binaryFound: boolean }> {
+    await this.stopRpcWorker();
+    const bin = this.findSiblingBinary(process.platform === "win32" ? "rpc-server.exe" : "rpc-server");
+    if (!bin) {
+      throw new Error(
+        "rpc-server не найден в runtime/llama-cpp/. Установите llama-server с поддержкой RPC (или скачайте сборку llama.cpp с rpc-server)."
+      );
+    }
+    this.rpcPort = port;
+    const child = spawn(bin, ["--host", "0.0.0.0", "--port", String(port), "-c"], {
+      cwd: this.rootDir,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    this.rpcProc = child;
+    this.log("info", `Запущен RPC Cluster Worker на 0.0.0.0:${port} (PID ${child.pid ?? "?"})`);
+    child.stdout?.on("data", (d: Buffer) => this.log("llama", `[rpc] ${d.toString("utf-8").trim()}`));
+    child.stderr?.on("data", (d: Buffer) => this.log("llama", `[rpc] ${d.toString("utf-8").trim()}`));
+    child.on("exit", (code) => {
+      if (this.rpcProc === child) this.rpcProc = null;
+      this.log("warn", `RPC Cluster Worker остановлен (code=${code})`);
+    });
+    return this.getRpcWorkerStatus();
+  }
+
+  async stopRpcWorker(): Promise<{ running: boolean; port: number; pid: number | null; binaryFound: boolean }> {
+    if (this.rpcProc) {
+      const p = this.rpcProc;
+      this.rpcProc = null;
+      try {
+        p.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+    return this.getRpcWorkerStatus();
   }
 
   private async loadCustomDirs(): Promise<void> {
@@ -492,9 +591,13 @@ export class LlamaRunner {
     }
   }
 
-  async connectUpstream(upstreamUrl: string, modelName = "External Local Model"): Promise<EngineRuntimeState> {
+  async connectUpstream(
+    upstreamUrl: string,
+    modelName = "External Local Model",
+    apiKey?: string
+  ): Promise<EngineRuntimeState> {
     await this.stop();
-    this.remoteAuthToken = null;
+    this.remoteAuthToken = apiKey?.trim() || null;
     const cleaned = upstreamUrl.replace(/\/+$/, "");
     this.state = {
       ...this.state,
@@ -510,7 +613,7 @@ export class LlamaRunner {
       lastError: null,
       lastCommand: `proxy -> ${cleaned}`
     };
-    this.log("info", `Подключён внешний OpenAI-совместимый бэкенд: ${cleaned}`);
+    this.log("info", `Подключён внешний OpenAI-совместимый бэкенд: ${cleaned} (${modelName})`);
     return this.getState();
   }
 

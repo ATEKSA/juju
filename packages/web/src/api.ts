@@ -1,4 +1,5 @@
 import type {
+  ClusterNode,
   DownloadTaskState,
   EngineRuntimeState,
   GgufInspectionResult,
@@ -12,6 +13,13 @@ import type {
   TierPlan,
   WorkspaceNode
 } from "@simple/shared";
+
+export interface RpcWorkerStatus {
+  running: boolean;
+  port: number;
+  pid: number | null;
+  binaryFound: boolean;
+}
 
 export interface ModelDirEntry {
   path: string;
@@ -47,6 +55,10 @@ export interface AppStateResponse {
   downloads: DownloadTaskState[];
   chats: SavedChatSession[];
   network: NetworkShareConfig;
+  cluster: {
+    nodes: ClusterNode[];
+    worker: RpcWorkerStatus;
+  };
   modelsDir: string;
   runtimeDir: string;
   workspaceDir: string;
@@ -155,12 +167,34 @@ export const api = {
       body: JSON.stringify({ modelId, options, binaryPath })
     }),
 
-  connectUpstream: (upstreamUrl: string, modelName: string) =>
+  connectUpstream: (upstreamUrl: string, modelName: string, apiKey?: string) =>
     reqJson<{ engine: EngineRuntimeState }>("/api/engine/connect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ upstreamUrl, modelName })
+      body: JSON.stringify({ upstreamUrl, modelName, apiKey })
     }),
+
+  saveClusterNode: (node: Partial<ClusterNode>) =>
+    reqJson<{ nodes: ClusterNode[]; plan: TierPlan }>("/api/cluster/nodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(node)
+    }),
+
+  removeClusterNode: (id: string) =>
+    reqJson<{ nodes: ClusterNode[]; plan: TierPlan }>(`/api/cluster/nodes/${id}`, {
+      method: "DELETE"
+    }),
+
+  startRpcWorker: (port = 50052) =>
+    reqJson<{ worker: RpcWorkerStatus }>("/api/cluster/worker/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port })
+    }),
+
+  stopRpcWorker: () =>
+    reqJson<{ worker: RpcWorkerStatus }>("/api/cluster/worker/stop", { method: "POST" }),
 
   stopEngine: () =>
     reqJson<{ engine: EngineRuntimeState }>("/api/engine/stop", { method: "POST" }),
