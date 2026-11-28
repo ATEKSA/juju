@@ -318,7 +318,8 @@ export function StudioView({
                           onClick={() => onLaunchModel(m.id)}
                         >
                           <Play size={13} />
-                          Запустить {m.name}
+                          Запустить {m.provider === "LM Studio" ? "[LM Studio] " : ""}
+                          {m.name}
                         </button>
                       ))}
                     </div>

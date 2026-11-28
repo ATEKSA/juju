@@ -255,7 +255,7 @@ export function App() {
           >
             {state.models.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.localPath ? "[Скачано] " : ""}
+                {m.provider === "LM Studio" ? "[LM Studio] " : m.localPath ? "[Скачано] " : ""}
                 {m.name}
               </option>
             ))}
@@ -392,6 +392,7 @@ export function App() {
               detectedHardware={state.hardware.detected}
               presets={state.hardware.presets}
               models={state.models}
+              modelDirs={state.modelDirs ?? []}
               activeModelId={activeModelId}
               modelsDir={state.modelsDir}
               engine={engine}
@@ -400,8 +401,16 @@ export function App() {
                 handleModelChange(id);
                 setView("tierer");
               }}
-              onModelsUpdated={(models, nextId) => {
-                setState((prev) => (prev ? { ...prev, models } : prev));
+              onModelsUpdated={(models, nextId, modelDirs) => {
+                setState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        models,
+                        modelDirs: modelDirs ?? prev.modelDirs
+                      }
+                    : prev
+                );
                 if (nextId) handleModelChange(nextId);
               }}
               onInstallRuntime={(b) => void handleInstallRuntime(b)}

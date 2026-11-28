@@ -2,11 +2,13 @@ import { useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
+  FolderPlus,
   FolderSearch,
   HardDrive,
   Play,
   Search,
   SlidersHorizontal,
+  Trash2,
   Upload
 } from "lucide-react";
 import {
@@ -16,19 +18,20 @@ import {
   type HardwareProfile,
   type ModelSpec
 } from "@simple/shared";
-import { api, type HfRepoFile } from "../api";
+import { api, type HfRepoFile, type ModelDirEntry } from "../api";
 
 interface Props {
   hardware: HardwareProfile;
   detectedHardware: HardwareProfile;
   presets: HardwareProfile[];
   models: ModelSpec[];
+  modelDirs: ModelDirEntry[];
   activeModelId: string;
   modelsDir: string;
   engine: EngineRuntimeState;
   onSelectHardware: (presetId: string | null, custom?: Partial<HardwareProfile>) => Promise<void>;
   onOpenPlanner: (modelId: string) => void;
-  onModelsUpdated: (models: ModelSpec[], activeId?: string) => void;
+  onModelsUpdated: (models: ModelSpec[], activeId?: string, modelDirs?: ModelDirEntry[]) => void;
   onInstallRuntime: (backend: "vulkan" | "cuda" | "cpu") => void;
   onDownloadModel: (params: { modelId?: string; hfRepo?: string; ggufHint?: string; directUrl?: string; label?: string }) => void;
   onLaunchModel: (modelId: string) => void;
@@ -39,6 +42,7 @@ export function ModelsView({
   detectedHardware,
   presets,
   models,
+  modelDirs,
   activeModelId,
   modelsDir,
   engine,
@@ -54,6 +58,8 @@ export function ModelsView({
   const [inspectResult, setInspectResult] = useState<GgufInspectionResult | null>(null);
   const [inspectErr, setInspectErr] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [newDirPath, setNewDirPath] = useState("");
+  const [dirErr, setDirErr] = useState<string | null>(null);
 
   const [hfRepoInput, setHfRepoInput] = useState("unsloth/Qwen3-4B-GGUF");
   const [hfFiles, setHfFiles] = useState<HfRepoFile[]>([]);
@@ -80,10 +86,27 @@ export function ModelsView({
     setScanning(true);
     try {
       const res = await api.scanModels();
-      onModelsUpdated(res.all);
+      onModelsUpdated(res.all, undefined, res.modelDirs);
     } finally {
       setScanning(false);
     }
+  };
+
+  const handleAddDir = async () => {
+    if (!newDirPath.trim()) return;
+    setDirErr(null);
+    try {
+      const res = await api.addModelDir(newDirPath.trim());
+      setNewDirPath("");
+      onModelsUpdated(res.all, undefined, res.modelDirs);
+    } catch (err) {
+      setDirErr((err as Error).message);
+    }
+  };
+
+  const handleRemoveDir = async (dirPath: string) => {
+    const res = await api.removeModelDir(dirPath);
+    onModelsUpdated(res.all, undefined, res.modelDirs);
   };
 
   const handleBrowseHf = async () => {
@@ -113,8 +136,80 @@ export function ModelsView({
           </div>
           <button type="button" className="btn" onClick={() => void handleScan()} disabled={scanning}>
             <FolderSearch size={14} />
-            {scanning ? "Сканирую..." : "Сканировать models/"}
+            {scanning ? "Сканирую..." : "Сканировать SiMplE + LM Studio"}
           </button>
+        </div>
+
+        {/* Auto-Discovered Model Folders (SiMplE + LM Studio + Custom) */}
+        <div className="panel">
+          <div className="panel-head">
+            <div>
+              <h2 className="panel-title">Папки с локальными моделями (SiMplE + LM Studio)</h2>
+              <div className="panel-sub">
+                Модели из LM Studio подхватываются автоматически (включая вложенные папки и многотомные .gguf). Можно добавить любую свою папку.
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+            {modelDirs.map((d) => (
+              <div
+                key={d.path}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "6px 10px",
+                  background: "var(--bg-well)",
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-sm)",
+                  fontSize: 12.5
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <span className={`pill ${d.exists ? "optimal" : ""}`}>{d.source}</span>
+                  <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {d.path}
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ color: d.exists ? "var(--status-ok)" : "var(--ink-subtle)", fontSize: 12 }}>
+                    {d.exists ? "активна" : "не найдена"}
+                  </span>
+                  {d.removable && (
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      onClick={() => void handleRemoveDir(d.path)}
+                      title="Удалить папку из сканирования"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <input
+              className="input mono"
+              style={{ flex: 1, minWidth: 260 }}
+              value={newDirPath}
+              onChange={(e) => setNewDirPath(e.target.value)}
+              placeholder="Например: D:\LMStudio\models или C:\Users\...\models"
+            />
+            <button type="button" className="btn" onClick={() => void handleAddDir()}>
+              <FolderPlus size={14} />
+              Добавить папку
+            </button>
+          </div>
+          {dirErr && (
+            <div className="alert-item err" style={{ marginTop: 8 }}>
+              {dirErr}
+            </div>
+          )}
         </div>
 
         {/* 1-Click llama.cpp Runtime Installer */}
@@ -172,7 +267,12 @@ export function ModelsView({
                     <td>
                       <div style={{ fontWeight: 600 }}>
                         {m.name}
-                        {isDownloaded && (
+                        {m.provider === "LM Studio" && (
+                          <span className="pill ssd-stream" style={{ marginLeft: 8 }}>
+                            LM Studio
+                          </span>
+                        )}
+                        {isDownloaded && m.provider !== "LM Studio" && (
                           <span className="pill optimal" style={{ marginLeft: 8 }}>
                             Скачано
                           </span>

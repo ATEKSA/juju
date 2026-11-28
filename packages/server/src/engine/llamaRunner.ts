@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -18,6 +19,13 @@ export interface LogEntry {
   message: string;
 }
 
+export interface ModelDirEntry {
+  path: string;
+  source: "SiMplE" | "LM Studio" | "Пользовательская";
+  exists: boolean;
+  removable: boolean;
+}
+
 export class LlamaRunner {
   private proc: ChildProcess | null = null;
   private logs: LogEntry[] = [];
@@ -25,11 +33,14 @@ export class LlamaRunner {
   private state: EngineRuntimeState;
   private localModelsDir: string;
   private runtimeDir: string;
+  private customDirsFile: string;
+  private customDirs: string[] = [];
   private activePlan: TierPlan | null = null;
 
   constructor(private rootDir: string) {
     this.localModelsDir = path.join(rootDir, "models");
     this.runtimeDir = path.join(rootDir, "runtime", "llama-cpp");
+    this.customDirsFile = path.join(rootDir, "model-dirs.json");
     this.state = {
       status: "stopped",
       mode: "llama-server",
@@ -53,7 +64,107 @@ export class LlamaRunner {
   async init(): Promise<void> {
     await fsp.mkdir(this.localModelsDir, { recursive: true });
     await fsp.mkdir(this.runtimeDir, { recursive: true });
+    await this.loadCustomDirs();
     await this.detectBinary();
+  }
+
+  private async loadCustomDirs(): Promise<void> {
+    try {
+      if (fs.existsSync(this.customDirsFile)) {
+        const raw = JSON.parse(await fsp.readFile(this.customDirsFile, "utf-8")) as unknown;
+        if (Array.isArray(raw)) {
+          this.customDirs = raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+        }
+      }
+    } catch {
+      this.customDirs = [];
+    }
+  }
+
+  private async saveCustomDirs(): Promise<void> {
+    await fsp.writeFile(this.customDirsFile, JSON.stringify(this.customDirs, null, 2), "utf-8");
+  }
+
+  async addCustomModelDir(dirPath: string): Promise<ModelDirEntry[]> {
+    const resolved = path.resolve(dirPath.trim());
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Папка не найдена: ${resolved}`);
+    }
+    const norm = resolved.toLowerCase();
+    if (!this.customDirs.some((d) => path.resolve(d).toLowerCase() === norm)) {
+      this.customDirs.push(resolved);
+      await this.saveCustomDirs();
+    }
+    return this.getModelDirs();
+  }
+
+  async removeCustomModelDir(dirPath: string): Promise<ModelDirEntry[]> {
+    const norm = path.resolve(dirPath).toLowerCase();
+    this.customDirs = this.customDirs.filter((d) => path.resolve(d).toLowerCase() !== norm);
+    await this.saveCustomDirs();
+    return this.getModelDirs();
+  }
+
+  private readLmStudioCustomPath(): string[] {
+    const found: string[] = [];
+    const home = os.homedir();
+    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+    const candidates = [
+      path.join(home, ".lmstudio", "settings.json"),
+      path.join(appData, "LM Studio", "settings.json"),
+      path.join(home, ".cache", "lm-studio", "settings.json")
+    ];
+    for (const cfg of candidates) {
+      try {
+        if (!fs.existsSync(cfg)) continue;
+        const json = JSON.parse(fs.readFileSync(cfg, "utf-8")) as Record<string, unknown>;
+        for (const key of ["downloadsFolder", "modelsDirectory", "modelDirectory"]) {
+          const v = json[key];
+          if (typeof v === "string" && v.trim().length > 0) {
+            found.push(path.resolve(v.trim()));
+          }
+        }
+      } catch {
+        // ignore unreadable LM Studio config
+      }
+    }
+    return found;
+  }
+
+  getModelDirs(extraDirs: string[] = []): ModelDirEntry[] {
+    const entries: ModelDirEntry[] = [];
+    const seen = new Set<string>();
+    const add = (dir: string, source: ModelDirEntry["source"], removable: boolean) => {
+      const resolved = path.resolve(dir);
+      const key = resolved.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      let exists = false;
+      try {
+        exists = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
+      } catch {
+        exists = false;
+      }
+      entries.push({ path: resolved, source, exists, removable });
+    };
+
+    add(this.localModelsDir, "SiMplE", false);
+
+    // LM Studio default and configured model directories
+    const home = os.homedir();
+    for (const cfgDir of this.readLmStudioCustomPath()) {
+      add(cfgDir, "LM Studio", false);
+    }
+    add(path.join(home, ".lmstudio", "models"), "LM Studio", false);
+    add(path.join(home, ".cache", "lm-studio", "models"), "LM Studio", false);
+
+    for (const custom of this.customDirs) {
+      add(custom, "Пользовательская", true);
+    }
+    for (const extra of extraDirs) {
+      if (extra) add(extra, "Пользовательская", false);
+    }
+    return entries;
   }
 
   getModelsDir(): string {
@@ -146,50 +257,113 @@ export class LlamaRunner {
     return null;
   }
 
-  async inspectLocalGguf(filePath: string): Promise<GgufInspectionResult> {
+  async inspectLocalGguf(
+    filePath: string,
+    overrideTotalBytes?: number,
+    sourceLabel?: ModelDirEntry["source"]
+  ): Promise<GgufInspectionResult> {
     const resolved = path.resolve(filePath);
     const stat = await fsp.stat(resolved);
-    const readLen = Math.min(stat.size, 16 * 1024 * 1024); // First 16 MB covers metadata + tensor table
+    const totalSizeBytes = overrideTotalBytes && overrideTotalBytes > stat.size ? overrideTotalBytes : stat.size;
+    const readLen = Math.min(stat.size, 16 * 1024 * 1024);
     const fd = await fsp.open(resolved, "r");
     try {
       const buf = Buffer.alloc(readLen);
       await fd.read(buf, 0, readLen, 0);
-      return parseGgufHeader(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
+      const inspected = parseGgufHeader(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
         fileName: path.basename(resolved),
         filePath: resolved,
-        fileSizeBytes: stat.size
+        fileSizeBytes: totalSizeBytes
       });
+      if (sourceLabel === "LM Studio") {
+        inspected.spec.provider = "LM Studio";
+        const parentFolder = path.basename(path.dirname(resolved));
+        const safeParent = parentFolder.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+        inspected.spec.id = `lmstudio-${safeParent}-${path.basename(resolved).toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+        inspected.spec.notes = `Найдено в LM Studio (${parentFolder}). ${inspected.spec.notes}`;
+      } else if (sourceLabel === "Пользовательская") {
+        inspected.spec.provider = "Локальная папка";
+      }
+      return inspected;
     } finally {
       await fd.close();
     }
   }
 
+  private async collectGgufFilesRecursive(dir: string, maxDepth = 5, depth = 0): Promise<string[]> {
+    if (depth > maxDepth) return [];
+    const found: string[] = [];
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") && depth > 0) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        found.push(...(await this.collectGgufFilesRecursive(full, maxDepth, depth + 1)));
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".gguf")) {
+        found.push(full);
+      }
+    }
+    return found;
+  }
+
   async scanLocalModels(extraDirs: string[] = []): Promise<GgufInspectionResult[]> {
-    const dirs = [this.localModelsDir, ...extraDirs].filter((d) => d && fs.existsSync(d));
+    const dirs = this.getModelDirs(extraDirs).filter((d) => d.exists);
     const results: GgufInspectionResult[] = [];
     const seen = new Set<string>();
 
-    for (const dir of dirs) {
-      try {
-        const entries = await fsp.readdir(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".gguf")) continue;
-          // Skip secondary split shards like -00002-of-00005.gguf
-          if (/-\d{5}-of-\d{5}\.gguf$/i.test(entry.name) && !/-00001-of-/i.test(entry.name)) {
-            continue;
-          }
-          const full = path.join(dir, entry.name);
-          if (seen.has(full)) continue;
-          seen.add(full);
-          try {
-            const inspected = await this.inspectLocalGguf(full);
-            results.push(inspected);
-          } catch (err) {
-            this.log("warn", `Не удалось прочитать GGUF ${entry.name}: ${(err as Error).message}`);
-          }
+    for (const dirEntry of dirs) {
+      const files = await this.collectGgufFilesRecursive(dirEntry.path, 5);
+      // Group multi-part split shards (e.g. model-00001-of-00004.gguf) to compute combined disk size
+      const shardGroups = new Map<string, string[]>();
+      for (const full of files) {
+        const base = path.basename(full);
+        const m = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i.exec(base);
+        if (m) {
+          const key = `${path.dirname(full).toLowerCase()}|${m[1].toLowerCase()}`;
+          const list = shardGroups.get(key) ?? [];
+          list.push(full);
+          shardGroups.set(key, list);
         }
-      } catch {
-        // ignore unreadable dir
+      }
+
+      for (const full of files) {
+        const base = path.basename(full);
+        // Skip vision mmproj / projector / imatrix helper GGUFs
+        if (/(^|[-_.])(mmproj|projector|imatrix)([-_.]|$)/i.test(base)) continue;
+        // For split GGUF shards, only index shard 00001 and sum all shards' sizes
+        const splitMatch = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i.exec(base);
+        if (splitMatch && splitMatch[2] !== "00001") continue;
+
+        const key = path.resolve(full).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        let combinedBytes: number | undefined;
+        if (splitMatch) {
+          const groupKey = `${path.dirname(full).toLowerCase()}|${splitMatch[1].toLowerCase()}`;
+          const shards = shardGroups.get(groupKey) ?? [full];
+          let sum = 0;
+          for (const s of shards) {
+            try {
+              sum += (await fsp.stat(s)).size;
+            } catch {
+              // ignore
+            }
+          }
+          if (sum > 0) combinedBytes = sum;
+        }
+
+        try {
+          const inspected = await this.inspectLocalGguf(full, combinedBytes, dirEntry.source);
+          results.push(inspected);
+        } catch (err) {
+          this.log("warn", `Не удалось прочитать GGUF ${base}: ${(err as Error).message}`);
+        }
       }
     }
     return results;

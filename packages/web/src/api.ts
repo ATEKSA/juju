@@ -11,6 +11,13 @@ import type {
   WorkspaceNode
 } from "@simple/shared";
 
+export interface ModelDirEntry {
+  path: string;
+  source: "SiMplE" | "LM Studio" | "Пользовательская";
+  exists: boolean;
+  removable: boolean;
+}
+
 export interface AppStateResponse {
   hardware: {
     active: HardwareProfile;
@@ -19,6 +26,7 @@ export interface AppStateResponse {
   };
   models: ModelSpec[];
   localModelCount: number;
+  modelDirs: ModelDirEntry[];
   activeModelId: string;
   activePlan: TierPlan;
   engine: EngineRuntimeState;
@@ -63,10 +71,24 @@ export const api = {
     }),
 
   scanModels: (extraDirs?: string[]) =>
-    reqJson<{ local: ModelSpec[]; all: ModelSpec[] }>("/api/models/scan", {
+    reqJson<{ local: ModelSpec[]; all: ModelSpec[]; modelDirs: ModelDirEntry[] }>("/api/models/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ extraDirs })
+    }),
+
+  addModelDir: (dirPath: string) =>
+    reqJson<{ modelDirs: ModelDirEntry[]; local: ModelSpec[]; all: ModelSpec[] }>("/api/models/dirs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: dirPath })
+    }),
+
+  removeModelDir: (dirPath: string) =>
+    reqJson<{ modelDirs: ModelDirEntry[]; local: ModelSpec[]; all: ModelSpec[] }>("/api/models/dirs/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: dirPath })
     }),
 
   inspectGgufFile: async (file: File): Promise<{ inspection: GgufInspectionResult; plan: TierPlan }> => {

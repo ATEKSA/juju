@@ -318,6 +318,7 @@ export class SimpleServer {
         },
         models: this.getAllModels(),
         localModelCount: this.localModels.length,
+        modelDirs: this.runner.getModelDirs(),
         activeModelId: this.activeModelId,
         activePlan: this.getCurrentPlan(),
         engine: this.runner.getState(),
@@ -473,11 +474,35 @@ export class SimpleServer {
       return;
     }
 
-    // ---- Scan & Inspect Local GGUF ----
+    // ---- Scan, Custom Model Dirs & Inspect Local GGUF ----
     if (method === "POST" && pathname === "/api/models/scan") {
       const body = await this.readJson<{ extraDirs?: string[] }>(req);
       const local = await this.refreshLocalModels(body.extraDirs ?? []);
-      this.sendJson(res, 200, { local, all: this.getAllModels() });
+      this.sendJson(res, 200, { local, all: this.getAllModels(), modelDirs: this.runner.getModelDirs() });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/models/dirs") {
+      const body = await this.readJson<{ path?: string }>(req);
+      if (!body.path) {
+        this.sendJson(res, 400, { error: "Укажите путь к папке с .gguf моделями" });
+        return;
+      }
+      const modelDirs = await this.runner.addCustomModelDir(body.path);
+      const local = await this.refreshLocalModels();
+      this.sendJson(res, 200, { modelDirs, local, all: this.getAllModels() });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/models/dirs/remove") {
+      const body = await this.readJson<{ path?: string }>(req);
+      if (!body.path) {
+        this.sendJson(res, 400, { error: "Не указан путь папки" });
+        return;
+      }
+      const modelDirs = await this.runner.removeCustomModelDir(body.path);
+      const local = await this.refreshLocalModels();
+      this.sendJson(res, 200, { modelDirs, local, all: this.getAllModels() });
       return;
     }
 

@@ -133,3 +133,63 @@ test("SimpleServer rejects chat with 503 when stopped, then proxies live OpenAI/
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("LlamaRunner recursively discovers nested custom/LM-Studio GGUFs, sums split shards, and skips mmproj", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "simple-lmstudio-test-"));
+  const customModels = path.join(tmpDir, "lmstudio-fake-models");
+  const nestedRepo = path.join(customModels, "lmstudio-community", "Qwen3-MoE-Demo");
+  await fsp.mkdir(nestedRepo, { recursive: true });
+
+  // Build minimal valid GGUF v3 header (0 tensors, 2 metadata keys)
+  const enc = new TextEncoder();
+  const u32 = (v: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(v, 0);
+    return b;
+  };
+  const u64 = (v: number) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(BigInt(v), 0);
+    return b;
+  };
+  const str = (s: string) => {
+    const raw = Buffer.from(enc.encode(s));
+    return Buffer.concat([u64(raw.length), raw]);
+  };
+  const gguf = Buffer.concat([
+    Buffer.from("GGUF"),
+    u32(3),
+    u64(0),
+    u64(2),
+    str("general.architecture"),
+    u32(8),
+    str("qwen3moe"),
+    str("general.name"),
+    u32(8),
+    str("LMStudio-Test-Model")
+  ]);
+
+  await fsp.writeFile(path.join(nestedRepo, "demo-00001-of-00002.gguf"), gguf);
+  await fsp.writeFile(path.join(nestedRepo, "demo-00002-of-00002.gguf"), Buffer.alloc(4096));
+  await fsp.writeFile(path.join(nestedRepo, "mmproj-model-f16.gguf"), gguf);
+
+  const srv = new SimpleServer({ rootDir: tmpDir, port: 0, host: "127.0.0.1" });
+  await srv.init();
+
+  try {
+    const addRes = await srv.inject({
+      method: "POST",
+      url: "/api/models/dirs",
+      headers: { "Content-Type": "application/json" },
+      body: { path: customModels }
+    });
+    assert.equal(addRes.status, 200);
+    const data = addRes.json<{ local: Array<{ name: string; localPath?: string }> }>();
+    const found = data.local.filter((m) => m.localPath?.includes("lmstudio-fake-models"));
+    assert.equal(found.length, 1); // Skipped shard 00002 and skipped mmproj!
+    assert.match(found[0].name, /LMStudio-Test-Model/);
+  } finally {
+    await srv.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
